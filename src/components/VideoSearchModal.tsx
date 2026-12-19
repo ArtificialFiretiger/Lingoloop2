@@ -8,6 +8,7 @@ interface VideoSearchModalProps {
   onClose: () => void;
   onSelectVideo: (video: Video) => void;
   onCustomTranscript: (subtitles: SubtitleItem[], summary: string) => void;
+  onOpenSrtGuide?: () => void;
 }
 
 export const VideoSearchModal: React.FC<VideoSearchModalProps> = ({
@@ -15,6 +16,7 @@ export const VideoSearchModal: React.FC<VideoSearchModalProps> = ({
   onClose,
   onSelectVideo,
   onCustomTranscript,
+  onOpenSrtGuide,
 }) => {
   const [query, setQuery] = useState('');
   const [customUrl, setCustomUrl] = useState('');
@@ -300,7 +302,16 @@ export const VideoSearchModal: React.FC<VideoSearchModalProps> = ({
                     Paste YouTube transcript, .SRT, or .VTT captions
                   </label>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Parsed deterministically (timestamps preserved, no AI subtitle generation). English translations are added automatically.
+                    Parsed deterministically (timestamps preserved, no AI subtitle generation). English translations are added automatically.{' '}
+                    {onOpenSrtGuide && (
+                      <button
+                        type="button"
+                        onClick={onOpenSrtGuide}
+                        className="font-medium text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors"
+                      >
+                        How to add SRT?
+                      </button>
+                    )}
                   </p>
                 </div>
 

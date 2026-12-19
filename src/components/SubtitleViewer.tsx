@@ -23,6 +23,7 @@ interface SubtitleViewerProps {
   onToggleEnglish: () => void;
   onRetry: () => void;
   onOpenImport: () => void;
+  onOpenSrtGuide: () => void;
   onTranslateMissing: () => void;
   error?: string | null;
   errorCode?: SubtitleErrorCode | null;
@@ -42,6 +43,7 @@ export const SubtitleViewer: React.FC<SubtitleViewerProps> = ({
   onToggleEnglish,
   onRetry,
   onOpenImport,
+  onOpenSrtGuide,
   onTranslateMissing,
   error,
   errorCode,
@@ -171,6 +173,14 @@ export const SubtitleViewer: React.FC<SubtitleViewerProps> = ({
                 <span>Open on YouTube</span>
               </a>
             </div>
+
+            <button
+              type="button"
+              onClick={onOpenSrtGuide}
+              className="text-xs font-medium text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors"
+            >
+              How to manually add SRT subtitles
+            </button>
           </div>
         ) : subtitles.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full min-h-[240px] text-center text-slate-400 gap-2">

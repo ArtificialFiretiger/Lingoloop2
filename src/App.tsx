@@ -13,6 +13,7 @@ import { WordLookupModal } from './components/WordLookupModal';
 import { VocabularyDeck } from './components/VocabularyDeck';
 import { QuizModal } from './components/QuizModal';
 import { VideoSearchModal } from './components/VideoSearchModal';
+import { SrtGuideModal } from './components/SrtGuideModal';
 import { Award, FileText, Play, Search } from 'lucide-react';
 
 // Real, oEmbed-verified French YouTube videos with Subtitles/CC enabled on YouTube
@@ -111,6 +112,7 @@ export default function App() {
   // Modals
   const [searchModalOpen, setSearchModalOpen] = useState(false);
   const [searchInitialTab, setSearchInitialTab] = useState<'search' | 'paste'>('search');
+  const [srtGuideOpen, setSrtGuideOpen] = useState(false);
   const [vocabModalOpen, setVocabModalOpen] = useState(false);
   const [quizModalOpen, setQuizModalOpen] = useState(false);
   const [activeWordLookup, setActiveWordLookup] = useState<{ word: string; sentence: string } | null>(
@@ -334,7 +336,7 @@ export default function App() {
               </p>
 
               <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
                     onClick={() => openSearchModal('paste')}
@@ -342,6 +344,13 @@ export default function App() {
                   >
                     <FileText className="w-3.5 h-3.5" />
                     <span>Import SRT / Transcript</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSrtGuideOpen(true)}
+                    className="text-xs font-medium text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors whitespace-nowrap"
+                  >
+                    How to add SRT?
                   </button>
                 </div>
 
@@ -373,6 +382,7 @@ export default function App() {
               onToggleEnglish={() => setShowEnglish(!showEnglish)}
               onRetry={() => setFetchTrigger((n) => n + 1)}
               onOpenImport={() => openSearchModal('paste')}
+              onOpenSrtGuide={() => setSrtGuideOpen(true)}
               onTranslateMissing={handleTranslateMissing}
               error={subtitleError}
               errorCode={subtitleErrorCode}
@@ -454,6 +464,14 @@ export default function App() {
           onClose={() => setSearchModalOpen(false)}
           onSelectVideo={setCurrentVideo}
           onCustomTranscript={handleCustomTranscript}
+          onOpenSrtGuide={() => setSrtGuideOpen(true)}
+        />
+      )}
+
+      {srtGuideOpen && (
+        <SrtGuideModal
+          onClose={() => setSrtGuideOpen(false)}
+          onOpenImporter={() => openSearchModal('paste')}
         />
       )}
 
