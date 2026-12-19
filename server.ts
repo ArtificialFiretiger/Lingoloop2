@@ -1,0 +1,646 @@
+import express from 'express';
+import { createServer as createViteServer } from 'vite';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import dotenv from 'dotenv';
+import { GoogleGenAI, Type } from '@google/genai';
+import {
+  YoutubeTranscript,
+  YoutubeTranscriptDisabledError,
+  YoutubeTranscriptNotAvailableError,
+  YoutubeTranscriptNotAvailableLanguageError,
+  YoutubeTranscriptTooManyRequestError,
+  YoutubeTranscriptVideoUnavailableError,
+} from 'youtube-transcript';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+app.use(express.json({ limit: '2mb' }));
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+interface VideoItem {
+  id: string;
+  title: string;
+  channel: string;
+  duration: string;
+  level: 'Débutant' | 'Intermédiaire' | 'Avancé' | 'Tous niveaux';
+  thumbnail: string;
+  description: string;
+  tags: string[];
+  hasCaptions: boolean;
+  views?: string;
+}
+
+// Real, oEmbed-verified French YouTube videos with Subtitles/CC enabled on YouTube
+const DEFAULT_VIDEOS: VideoItem[] = [
+  {
+    id: 'BC6Wa27VVz0',
+    title: 'Comment apprendre le français dans le bon ordre ?',
+    channel: 'innerFrench',
+    duration: '13:41',
+    level: 'Intermédiaire',
+    thumbnail: 'https://i.ytimg.com/vi/BC6Wa27VVz0/hqdefault.jpg',
+    description: 'Clear, natural French spoken at an accessible pace with YouTube closed captions.',
+    tags: ['Méthode', 'innerFrench', 'CC'],
+    hasCaptions: true,
+  },
+  {
+    id: 'WUKQ1RBt2_I',
+    title: '12 Expressions de TOUS LES JOURS - Le VRAI français utilisé au Quotidien.',
+    channel: 'Français avec Pierre',
+    duration: '13:01',
+    level: 'Tous niveaux',
+    thumbnail: 'https://i.ytimg.com/vi/WUKQ1RBt2_I/hqdefault.jpg',
+    description: 'Everyday spoken French expressions explained clearly with captions.',
+    tags: ['Expressions', 'Vocabulaire', 'CC'],
+    hasCaptions: true,
+  },
+  {
+    id: '1hxeVSy8wlM',
+    title: 'Pourquoi les Français ne sont jamais "excités"',
+    channel: 'innerFrench',
+    duration: '7:55',
+    level: 'Intermédiaire',
+    thumbnail: 'https://i.ytimg.com/vi/1hxeVSy8wlM/hqdefault.jpg',
+    description: 'Cultural nuance and false friends in French with full closed captions.',
+    tags: ['Culture', 'Nuances', 'CC'],
+    hasCaptions: true,
+  },
+  {
+    id: 'Yi4HfzgnlVY',
+    title: '15 Minutes of Casual French Chat | Real-Life French Listening Practice',
+    channel: 'Piece of French',
+    duration: '15:26',
+    level: 'Débutant',
+    thumbnail: 'https://i.ytimg.com/vi/Yi4HfzgnlVY/hqdefault.jpg',
+    description: 'Relaxed everyday French vlog ideal for listening practice with subtitles.',
+    tags: ['Vlog', 'Listening', 'CC'],
+    hasCaptions: true,
+  },
+];
+
+function extractVideoId(input: unknown): string | null {
+  if (typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (/^[\w-]{11}$/.test(trimmed)) return trimmed;
+  const patterns = [
+    /(?:youtube\.com\/watch\?(?:.*&)?v=)([\w-]{11})/,
+    /(?:youtu\.be\/)([\w-]{11})/,
+    /(?:youtube\.com\/embed\/)([\w-]{11})/,
+    /(?:youtube\.com\/shorts\/)([\w-]{11})/,
+    /(?:youtube\.com\/live\/)([\w-]{11})/,
+  ];
+  for (const pattern of patterns) {
+    const match = trimmed.match(pattern);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function inferLevel(title: string, desc: string): VideoItem['level'] {
+  const combined = `${title} ${desc}`.toLowerCase();
+  if (/\b(a1|a2|beginner|débutant|facile|easy|slow)\b/.test(combined)) return 'Débutant';
+  if (/\b(c1|c2|avancé|advanced|documentaire|philosophie|débat)\b/.test(combined)) return 'Avancé';
+  if (/\b(b1|b2|intermediate|intermédiaire|innerfrench|actualit)\b/.test(combined)) return 'Intermédiaire';
+  return 'Tous niveaux';
+}
+
+/**
+ * Inspect InnerTube player playabilityStatus solely to diagnose WHY
+ * youtube-transcript failed (e.g. cloud IP bot-block vs truly disabled CC).
+ */
+async function diagnoseYoutubeFailure(videoId: string): Promise<{
+  code: 'BOT_BLOCKED' | 'DISABLED' | 'UNAVAILABLE' | 'RATE_LIMITED';
+  message: string;
+}> {
+  try {
+    const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+      },
+      body: JSON.stringify({
+        context: { client: { clientName: 'ANDROID', clientVersion: '20.10.38', hl: 'fr', gl: 'FR' } },
+        videoId,
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (!resp.ok) {
+      return {
+        code: 'UNAVAILABLE',
+        message: `YouTube returned HTTP ${resp.status} while checking captions for this video.`,
+      };
+    }
+
+    const data = await resp.json();
+    const status = data?.playabilityStatus?.status;
+    const reason = String(data?.playabilityStatus?.reason || '');
+
+    if (status === 'LOGIN_REQUIRED' || /bot|sign in|connectez-vous/i.test(reason)) {
+      return {
+        code: 'BOT_BLOCKED',
+        message:
+          'YouTube is blocking automated caption extraction from this cloud server IP ("Sign in to confirm you\'re not a bot"). The video itself still plays with French CC in the player, and you can paste its transcript or upload an .SRT/.VTT file.',
+      };
+    }
+
+    if (status === 'ERROR' || status === 'UNPLAYABLE') {
+      return {
+        code: 'UNAVAILABLE',
+        message: reason || 'This YouTube video is unavailable or cannot be played.',
+      };
+    }
+
+    const tracks = data?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+    if (!Array.isArray(tracks) || tracks.length === 0) {
+      return {
+        code: 'DISABLED',
+        message: 'Subtitles are disabled or unavailable for this YouTube video.',
+      };
+    }
+  } catch {
+    // Ignore diagnostic network errors
+  }
+
+  return {
+    code: 'DISABLED',
+    message: 'Subtitles could not be retrieved for this YouTube video via youtube-transcript.',
+  };
+}
+
+/**
+ * Normalize youtube-transcript timestamps to seconds.
+ * srv3 XML returns integer milliseconds; classic XML returns float seconds.
+ */
+function normalizeTranscriptToSeconds(
+  rawTranscript: Array<{ text: string; offset: number; duration: number; lang?: string }>
+) {
+  let isMilliseconds = false;
+
+  if (rawTranscript.some((item) => !Number.isInteger(item.offset) || !Number.isInteger(item.duration))) {
+    isMilliseconds = false;
+  } else if (rawTranscript.length >= 2) {
+    const gaps: number[] = [];
+    for (let i = 1; i < Math.min(rawTranscript.length, 15); i++) {
+      const gap = rawTranscript[i].offset - rawTranscript[i - 1].offset;
+      if (gap > 0) gaps.push(gap);
+    }
+    gaps.sort((a, b) => a - b);
+    const medianGap = gaps.length > 0 ? gaps[Math.floor(gaps.length / 2)] : 0;
+    isMilliseconds = medianGap > 100;
+  } else if (rawTranscript.length === 1) {
+    isMilliseconds = rawTranscript[0].duration >= 100 || rawTranscript[0].offset >= 1000;
+  }
+
+  const divisor = isMilliseconds ? 1000 : 1;
+
+  return rawTranscript.map((item, index) => {
+    const startTime = Math.max(0, Number(item.offset) / divisor);
+    const duration = Math.max(0.5, Number(item.duration || (isMilliseconds ? 3000 : 3)) / divisor);
+    return {
+      id: index + 1,
+      startTime,
+      endTime: startTime + duration,
+      french: decodeHtmlEntities(item.text || ''),
+      english: '',
+      keyWords: [],
+      grammarNote: '',
+    };
+  }).filter((item) => item.french.length > 0);
+}
+
+async function translateLinesWithGemini(
+  frenchLines: string[]
+): Promise<{ translations: string[]; summary: string }> {
+  if (frenchLines.length === 0) {
+    return { translations: [], summary: '' };
+  }
+
+  const batchLines = frenchLines.slice(0, 60);
+  const prompt = `Translate each French subtitle line below into concise, natural English.
+Preserve the exact order and count (${batchLines.length} lines). Also write a 1-2 sentence English summary of what the video covers.
+Return JSON with:
+- translations: array of exactly ${batchLines.length} English strings
+- summary: short English summary`;
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: {
+      parts: [{ text: prompt }, { text: JSON.stringify(batchLines) }],
+    },
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          translations: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+          summary: { type: Type.STRING },
+        },
+      },
+    },
+  });
+
+  const parsed = JSON.parse(response.text || '{}');
+  return {
+    translations: Array.isArray(parsed.translations) ? parsed.translations : [],
+    summary: typeof parsed.summary === 'string' ? parsed.summary : '',
+  };
+}
+
+// Fetch real French YouTube videos with Subtitles/CC via YouTube InnerTube search
+app.get('/api/videos/search', async (req, res) => {
+  const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  if (!query) {
+    return res.json(DEFAULT_VIDEOS);
+  }
+
+  // Bias search towards French content if user didn't mention French
+  const searchQuery = /fran[cç]ais|french|paris|lyon|qu[eé]bec|france|hugo|pierre|arte/i.test(query)
+    ? query
+    : `${query} français`;
+
+  try {
+    const resp = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: '2.20261201.01.00',
+            hl: 'fr',
+            gl: 'FR',
+          },
+        },
+        query: searchQuery,
+        params: 'EgIoAQ%3D%3D', // Filter: Subtitles / Closed Captions only
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!resp.ok) {
+      return res.status(502).json({ error: `YouTube search returned HTTP ${resp.status}.` });
+    }
+
+    const data = await resp.json();
+    const sections =
+      data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+
+    const videos: VideoItem[] = [];
+    const seen = new Set<string>();
+
+    for (const section of sections) {
+      const contents = section?.itemSectionRenderer?.contents || [];
+      for (const entry of contents) {
+        const v = entry?.videoRenderer;
+        if (!v || !v.videoId || !v.lengthText?.simpleText) continue;
+        if (seen.has(v.videoId)) continue;
+        seen.add(v.videoId);
+
+        const title = (v.title?.runs || []).map((r: any) => r.text).join('').trim();
+        const channel = (v.ownerText?.runs || []).map((r: any) => r.text).join('').trim();
+        const description = (v.detailedMetadataSnippets?.[0]?.snippetText?.runs || [])
+          .map((r: any) => r.text)
+          .join('')
+          .trim();
+        const badges = (v.badges || []).map((b: any) => b.metadataBadgeRenderer?.label).filter(Boolean);
+        const hasCaptions = badges.some((b: string) => /sous-titres|cc|subtitles/i.test(b));
+
+        videos.push({
+          id: v.videoId,
+          title: title || 'Vidéo française',
+          channel: channel || 'YouTube',
+          duration: v.lengthText.simpleText,
+          level: inferLevel(title, description),
+          thumbnail: `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+          description: description || 'French YouTube video with closed captions.',
+          tags: hasCaptions ? ['Français', 'CC'] : ['Français'],
+          hasCaptions,
+          views: v.shortViewCountText?.simpleText,
+        });
+
+        if (videos.length >= 12) break;
+      }
+      if (videos.length >= 12) break;
+    }
+
+    // Prioritize videos explicitly badged with captions
+    videos.sort((a, b) => Number(b.hasCaptions) - Number(a.hasCaptions));
+    return res.json(videos);
+  } catch (err: any) {
+    console.warn('YouTube search request failed:', err?.message || err);
+    return res.status(502).json({
+      error: 'Unable to reach YouTube search right now. Please try again or paste a YouTube URL directly.',
+    });
+  }
+});
+
+// Fetch real YouTube metadata via oEmbed when pasting a custom URL
+app.get('/api/videos/meta', async (req, res) => {
+  const videoId = extractVideoId(req.query.id);
+  if (!videoId) {
+    return res.status(400).json({ error: 'Invalid YouTube URL or 11-character video ID.' });
+  }
+
+  try {
+    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(
+      `https://www.youtube.com/watch?v=${videoId}`
+    )}&format=json`;
+    const resp = await fetch(oembedUrl, { signal: AbortSignal.timeout(5000) });
+
+    if (!resp.ok) {
+      return res.status(404).json({
+        error: 'This YouTube video was not found or cannot be embedded.',
+      });
+    }
+
+    const meta = await resp.json();
+    return res.json({
+      id: videoId,
+      title: meta.title || `YouTube Video (${videoId})`,
+      channel: meta.author_name || 'YouTube Creator',
+      duration: '—',
+      level: inferLevel(meta.title || '', ''),
+      thumbnail: meta.thumbnail_url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+      description: `Loaded from YouTube (${meta.author_name || 'Creator'}).`,
+      tags: ['YouTube', 'Français'],
+      hasCaptions: true,
+    } satisfies VideoItem);
+  } catch {
+    return res.status(502).json({ error: 'Could not verify video metadata from YouTube.' });
+  }
+});
+
+// Fetch subtitles strictly via youtube-transcript (NO AI fallback for subtitles!)
+app.post('/api/videos/subtitles', async (req, res) => {
+  const videoId = extractVideoId(req.body?.videoId);
+  if (!videoId) {
+    return res.status(400).json({
+      errorCode: 'INVALID_ID',
+      error: 'Invalid YouTube video ID. Expected an 11-character YouTube ID or valid YouTube URL.',
+    });
+  }
+
+  let rawTranscript: Array<{ text: string; offset: number; duration: number; lang?: string }> = [];
+  let selectedLang = 'fr';
+  let availableLanguages: string[] = [];
+
+  try {
+    try {
+      rawTranscript = await YoutubeTranscript.fetchTranscript(videoId, { lang: 'fr' });
+      selectedLang = 'fr';
+    } catch (err: any) {
+      if (err instanceof YoutubeTranscriptNotAvailableLanguageError) {
+        const match = String(err.message || '').match(/Available languages:\s*(.+)$/i);
+        availableLanguages = match
+          ? match[1].split(',').map((l) => l.trim()).filter(Boolean)
+          : [];
+        const frenchVariant = availableLanguages.find((l) => /^fr(-|_|$)/i.test(l));
+        if (frenchVariant) {
+          rawTranscript = await YoutubeTranscript.fetchTranscript(videoId, { lang: frenchVariant });
+          selectedLang = frenchVariant;
+        } else {
+          // Fall back to the video's default track (still real youtube-transcript, no AI)
+          rawTranscript = await YoutubeTranscript.fetchTranscript(videoId);
+          selectedLang = rawTranscript[0]?.lang || availableLanguages[0] || 'auto';
+        }
+      } else {
+        throw err;
+      }
+    }
+  } catch (err: any) {
+    if (err instanceof YoutubeTranscriptTooManyRequestError) {
+      return res.status(429).json({
+        errorCode: 'RATE_LIMITED',
+        error: 'YouTube temporarily rate-limited transcript requests. Please wait a moment and try again.',
+      });
+    }
+
+    if (err instanceof YoutubeTranscriptVideoUnavailableError) {
+      return res.status(404).json({
+        errorCode: 'UNAVAILABLE',
+        error: 'This YouTube video is unavailable, private, or removed.',
+      });
+    }
+
+    if (
+      err instanceof YoutubeTranscriptDisabledError ||
+      err instanceof YoutubeTranscriptNotAvailableError
+    ) {
+      const diag = await diagnoseYoutubeFailure(videoId);
+      const httpStatus = diag.code === 'BOT_BLOCKED' ? 503 : 422;
+      return res.status(httpStatus).json({
+        errorCode: diag.code,
+        error: diag.message,
+        availableLanguages,
+      });
+    }
+
+    return res.status(502).json({
+      errorCode: 'NETWORK',
+      error: err?.message || 'Failed to fetch captions via youtube-transcript.',
+    });
+  }
+
+  const subtitles = normalizeTranscriptToSeconds(rawTranscript);
+  if (subtitles.length === 0) {
+    return res.status(422).json({
+      errorCode: 'DISABLED',
+      error: 'YouTube returned an empty transcript for this video.',
+    });
+  }
+
+  // Translate the real extracted lines into English in real time
+  let summary = `Loaded ${subtitles.length} caption segments via youtube-transcript (${selectedLang}).`;
+  let translationPending = false;
+
+  try {
+    const frenchLines = subtitles.slice(0, 60).map((s) => s.french);
+    const { translations, summary: aiSummary } = await translateLinesWithGemini(frenchLines);
+    subtitles.slice(0, 60).forEach((sub, i) => {
+      if (translations[i]) sub.english = translations[i];
+    });
+    if (subtitles.length > 60) {
+      translationPending = true;
+    }
+    if (aiSummary) summary = aiSummary;
+  } catch (transErr: any) {
+    console.warn('Translation step failed:', transErr?.message || transErr);
+    translationPending = true;
+  }
+
+  return res.json({
+    subtitles,
+    summary,
+    source: 'youtube-transcript',
+    language: selectedLang,
+    availableLanguages,
+    translationPending,
+  });
+});
+
+// Translate a batch of real subtitle lines (used for on-demand / imported SRT/VTT translation)
+app.post('/api/ai/translate', async (req, res) => {
+  const lines = req.body?.lines;
+  if (!Array.isArray(lines) || lines.length === 0) {
+    return res.status(400).json({ error: 'Expected a non-empty array of subtitle lines.' });
+  }
+
+  const sanitized = lines.slice(0, 60).map((l) => String(l || '').trim());
+  try {
+    const result = await translateLinesWithGemini(sanitized);
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(502).json({
+      error: err?.message || 'Failed to translate subtitles.',
+    });
+  }
+});
+
+// Instant word lookup and grammar analysis
+app.post('/api/ai/word-lookup', async (req, res) => {
+  const word = typeof req.body?.word === 'string' ? req.body.word.trim() : '';
+  const contextSentence = typeof req.body?.contextSentence === 'string' ? req.body.contextSentence.trim() : '';
+  if (!word) {
+    return res.status(400).json({ error: 'A French word is required.' });
+  }
+
+  try {
+    const prompt = `Provide a concise linguistic breakdown for the French word "${word}" in the context of the sentence: "${contextSentence}".
+Return a JSON object containing:
+- word: string
+- lemma: base dictionary form (infinitive / masculine singular)
+- ipa: phonetic pronunciation in IPA
+- partOfSpeech: noun, verb, adjective, adverb, etc.
+- definition: clear English definition
+- exampleSentence: example sentence in French with English translation
+- nuance: explanation of idiomatic or contextual usage in this sentence`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            word: { type: Type.STRING },
+            lemma: { type: Type.STRING },
+            ipa: { type: Type.STRING },
+            partOfSpeech: { type: Type.STRING },
+            definition: { type: Type.STRING },
+            exampleSentence: { type: Type.STRING },
+            nuance: { type: Type.STRING },
+          },
+        },
+      },
+    });
+
+    const data = JSON.parse(response.text || '{}');
+    return res.json(data);
+  } catch (err: any) {
+    return res.status(502).json({ error: err?.message || 'Failed to lookup word.' });
+  }
+});
+
+// Generate comprehension quiz based on video title/transcript summary
+app.post('/api/ai/quiz', async (req, res) => {
+  const videoTitle = typeof req.body?.videoTitle === 'string' ? req.body.videoTitle.trim() : '';
+  const summary = typeof req.body?.summary === 'string' ? req.body.summary.trim() : '';
+  if (!videoTitle) {
+    return res.status(400).json({ error: 'Video title is required.' });
+  }
+
+  try {
+    const prompt = `Create a 3-question French listening comprehension quiz based on the video titled "${videoTitle}" with context: "${summary}".
+Return a JSON array of 3 questions. Each question must have:
+- id: number
+- question: question in French
+- options: array of 4 possible answers in French
+- correctAnswerIndex: number (0 to 3)
+- explanation: English explanation of the correct answer`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.INTEGER },
+              question: { type: Type.STRING },
+              options: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              correctAnswerIndex: { type: Type.INTEGER },
+              explanation: { type: Type.STRING },
+            },
+          },
+        },
+      },
+    });
+
+    const quiz = JSON.parse(response.text || '[]');
+    return res.json(quiz);
+  } catch (err: any) {
+    return res.status(502).json({ error: err?.message || 'Failed to generate quiz.' });
+  }
+});
+
+if (process.env.NODE_ENV !== 'production') {
+  const vite = await createViteServer({
+    server: { middlewareMode: true },
+    appType: 'spa',
+  });
+  app.use(vite.middlewares);
+} else {
+  const distPath = path.resolve(__dirname, 'dist');
+  app.use(express.static(distPath));
+  app.get('*', (_, res) => {
+    res.sendFile(path.resolve(distPath, 'index.html'));
+  });
+}
+
+const PORT = 3000;
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Server running on http://localhost:${PORT}`);
+});

@@ -1,0 +1,6 @@
+{
+  "name": "CinéFrançais // French Video Subtitle & Translation Lab",
+  "description": "Discover French YouTube videos, extract interactive bilingual subtitles, lookup vocabulary in real-time, and practice immersion.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
