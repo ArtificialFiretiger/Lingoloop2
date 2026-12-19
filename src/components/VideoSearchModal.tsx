@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { SubtitleItem, Video } from '../types';
-import { extractYoutubeVideoId, parseTranscriptText } from '../utils/transcriptParser';
+import { extractYoutubeVideoId, isYoutubeTimedtextUrl, parseTranscriptText } from '../utils/transcriptParser';
 import { AlertCircle, FileText, Link as LinkIcon, Loader2, Search, Upload, X } from 'lucide-react';
 
 interface VideoSearchModalProps {
@@ -91,14 +91,51 @@ export const VideoSearchModal: React.FC<VideoSearchModalProps> = ({
     e.preventDefault();
     setErrorMsg(null);
 
-    const parsed = parseTranscriptText(rawTranscriptText);
+    let textToParse = rawTranscriptText.trim();
+    if (!textToParse) {
+      setErrorMsg('Paste JSON3, SRT, VTT, YouTube transcript text, or a timedtext URL.');
+      return;
+    }
+
+    setLoading(true);
+
+    // If user pasted a YouTube timedtext URL from DevTools, fetch it securely server-side
+    if (isYoutubeTimedtextUrl(textToParse)) {
+      try {
+        const fetchRes = await fetch('/api/videos/timedtext-url', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: textToParse }),
+        });
+        const fetchData = await fetchRes.json();
+        if (!fetchRes.ok || !fetchData.raw) {
+          setLoading(false);
+          setErrorMsg(
+            fetchData.error ||
+              'Could not load that timedtext URL. Try pasting the JSON3 response text directly.'
+          );
+          return;
+        }
+        textToParse = fetchData.raw;
+      } catch {
+        setLoading(false);
+        setErrorMsg(
+          'Could not fetch that timedtext URL. In DevTools, copy the Response JSON3 text and paste it directly.'
+        );
+        return;
+      }
+    }
+
+    const parsed = parseTranscriptText(textToParse);
     if (parsed.length === 0) {
-      setErrorMsg('No subtitle lines detected. Paste SRT, VTT, or YouTube transcript text.');
+      setLoading(false);
+      setErrorMsg(
+        'No subtitle lines detected. Paste YouTube json3, timedtext XML, SRT, VTT, or transcript text.'
+      );
       return;
     }
 
     // Immediately load parsed French subtitles (zero AI used for subtitle parsing)
-    setLoading(true);
     let summary = `Imported ${parsed.length} caption segments.`;
     let finalSubs = parsed;
 
@@ -299,7 +336,7 @@ export const VideoSearchModal: React.FC<VideoSearchModalProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
-                    Paste YouTube transcript, .SRT, or .VTT captions
+                    Paste JSON3, timedtext URL, .SRT, .VTT, or YouTube transcript
                   </label>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                     Parsed deterministically (timestamps preserved, no AI subtitle generation). English translations are added automatically.{' '}
@@ -309,7 +346,7 @@ export const VideoSearchModal: React.FC<VideoSearchModalProps> = ({
                         onClick={onOpenSrtGuide}
                         className="font-medium text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors"
                       >
-                        How to add SRT?
+                        How to add SRT / JSON3?
                       </button>
                     )}
                   </p>
@@ -320,7 +357,7 @@ export const VideoSearchModal: React.FC<VideoSearchModalProps> = ({
                   <span>Upload File</span>
                   <input
                     type="file"
-                    accept=".srt,.vtt,.txt"
+                    accept=".srt,.vtt,.txt,.json,.json3"
                     onChange={handleFileUpload}
                     className="hidden"
                   />
@@ -331,7 +368,7 @@ export const VideoSearchModal: React.FC<VideoSearchModalProps> = ({
                 rows={9}
                 value={rawTranscriptText}
                 onChange={(e) => setRawTranscriptText(e.target.value)}
-                placeholder={`0:00\nBonjour à tous et bienvenue...\n0:04\nAujourd'hui, nous allons voir...`}
+                placeholder={`Paste:\n• YouTube timedtext URL (https://www.youtube.com/api/timedtext?...)\n• Raw json3 ({ "events": [...] })\n• .srt / .vtt cues\n• Or YouTube "Show transcript" lines (0:00 Bonjour à tous...)`}
                 className="w-full p-3 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-sm font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
 

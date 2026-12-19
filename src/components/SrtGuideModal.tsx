@@ -14,10 +14,18 @@ Bonjour à tous et bienvenue.
 00:00:04,500 --> 00:00:08,000
 Aujourd'hui, nous allons apprendre le français.`;
 
+const EXAMPLE_JSON3 = `{
+  "events": [
+    { "tStartMs": 0, "dDurationMs": 4200, "segs": [{ "utf8": "Bonjour à tous et bienvenue." }] },
+    { "tStartMs": 4500, "dDurationMs": 3500, "segs": [{ "utf8": "Aujourd'hui, nous allons apprendre le français." }] }
+  ]
+}`;
+
 export const SrtGuideModal: React.FC<SrtGuideModalProps> = ({
   onClose,
   onOpenImporter,
 }) => {
+  const [activeExample, setActiveExample] = useState<'json3' | 'srt'>('json3');
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -28,9 +36,11 @@ export const SrtGuideModal: React.FC<SrtGuideModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onClose]);
 
+  const currentExample = activeExample === 'json3' ? EXAMPLE_JSON3 : EXAMPLE_SRT;
+
   const handleCopyExample = async () => {
     try {
-      await navigator.clipboard.writeText(EXAMPLE_SRT);
+      await navigator.clipboard.writeText(currentExample);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
@@ -54,7 +64,7 @@ export const SrtGuideModal: React.FC<SrtGuideModalProps> = ({
           <div className="flex items-center gap-2">
             <FileText className="w-5 h-5 text-indigo-600 dark:text-indigo-400 shrink-0" />
             <h2 id="srt-guide-title" className="text-lg font-bold text-slate-900 dark:text-white">
-              How to manually add SRT subtitles
+              How to add YouTube JSON3 or SRT subtitles
             </h2>
           </div>
           <button
@@ -68,34 +78,79 @@ export const SrtGuideModal: React.FC<SrtGuideModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto py-5 space-y-5 text-sm text-slate-600 dark:text-slate-300">
-          <ol className="space-y-3 list-decimal list-inside leading-relaxed">
-            <li>
-              <strong className="text-slate-900 dark:text-white">Get your subtitles:</strong>{' '}
-              Use a <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">.srt</code> or{' '}
-              <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">.vtt</code> file, or open the video on YouTube, expand its description, click <strong className="text-slate-900 dark:text-white">Show transcript</strong>, and copy the timestamped lines.
-            </li>
-            <li>
-              <strong className="text-slate-900 dark:text-white">Open the importer:</strong>{' '}
-              Click <strong className="text-slate-900 dark:text-white">Import SRT / Transcript</strong> under the video player (or inside the subtitle panel if extraction fails).
-            </li>
-            <li>
-              <strong className="text-slate-900 dark:text-white">Upload or paste:</strong>{' '}
-              Choose <strong className="text-slate-900 dark:text-white">Upload File</strong> for a{' '}
-              <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">.srt</code>,{' '}
-              <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">.vtt</code>, or{' '}
-              <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">.txt</code> file, or paste the text directly into the box.
-            </li>
-            <li>
-              <strong className="text-slate-900 dark:text-white">Parse & translate:</strong>{' '}
-              Click <strong className="text-slate-900 dark:text-white">Parse &amp; Translate Subtitles</strong>. Timestamps are parsed directly with no AI subtitle generation, synced to the player for click-to-seek and looping, and translated into English automatically.
-            </li>
-          </ol>
+          <div className="space-y-2.5">
+            <h3 className="text-xs font-semibold text-slate-900 dark:text-white">
+              Option A — Grab YouTube&apos;s timedtext (json3) via DevTools
+            </h3>
+            <ol className="space-y-2 list-decimal list-inside leading-relaxed text-[13px]">
+              <li>Open the YouTube video and pause it.</li>
+              <li>
+                Press <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">F12</code>{' '}
+                (or <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">Ctrl+Shift+I</code> /{' '}
+                <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">Cmd+Option+I</code>) to open Developer Tools and click the <strong className="text-slate-900 dark:text-white">Network</strong> tab.
+              </li>
+              <li>
+                Type <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">timedtext</code> into the Network filter box.
+              </li>
+              <li>
+                Toggle <strong className="text-slate-900 dark:text-white">CC (Closed Captions)</strong> off and back on in the video player so a new request appears.
+              </li>
+              <li>
+                Right-click the <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">timedtext?...</code> entry and choose <strong className="text-slate-900 dark:text-white">Copy → Copy link address</strong> (or click the entry → <strong className="text-slate-900 dark:text-white">Response</strong> tab and copy the raw <code className="font-mono text-xs">json3</code> text directly).
+              </li>
+              <li>
+                Paste it directly into the <strong className="text-slate-900 dark:text-white">Import Transcript / SRT</strong> tab — no conversion to SRT needed!
+              </li>
+            </ol>
+          </div>
+
+          <div className="space-y-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+            <h3 className="text-xs font-semibold text-slate-900 dark:text-white">
+              Option B — Upload .srt, .vtt, .json3, or copy YouTube&apos;s transcript
+            </h3>
+            <p className="text-[13px] leading-relaxed">
+              You can also click <strong className="text-slate-900 dark:text-white">Upload File</strong> in the importer for any{' '}
+              <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">.json</code>,{' '}
+              <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">.json3</code>,{' '}
+              <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">.srt</code>,{' '}
+              <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">.vtt</code>, or{' '}
+              <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">.txt</code> file, or paste YouTube&apos;s timestamped lines (<code className="font-mono text-xs">0:00 Bonjour à tous</code>).
+            </p>
+          </div>
 
           <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                Example .srt format
-              </span>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1 p-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveExample('json3');
+                    setCopied(false);
+                  }}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                    activeExample === 'json3'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  json3 example
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveExample('srt');
+                    setCopied(false);
+                  }}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                    activeExample === 'srt'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  .srt example
+                </button>
+              </div>
+
               <button
                 type="button"
                 onClick={handleCopyExample}
@@ -106,12 +161,12 @@ export const SrtGuideModal: React.FC<SrtGuideModalProps> = ({
               </button>
             </div>
             <pre className="p-3.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-800 dark:text-slate-200 overflow-x-auto leading-relaxed">
-              {EXAMPLE_SRT}
+              {currentExample}
             </pre>
           </div>
 
           <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            You can also paste <code className="font-mono">.vtt</code> cues (using <code className="font-mono">.</code> instead of <code className="font-mono">,</code> for milliseconds) or YouTube transcript lines such as <code className="font-mono">0:00 Bonjour à tous</code>. If a file has more than 60 lines, click <strong className="text-slate-700 dark:text-slate-200">Translate</strong> in the subtitle panel header to translate the next batch.
+            Timestamps are parsed deterministically with no AI subtitle generation. If a transcript has more than 60 lines, click <strong className="text-slate-700 dark:text-slate-200">Translate</strong> in the subtitle panel header to translate the next batch.
           </p>
         </div>
 

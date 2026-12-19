@@ -514,6 +514,76 @@ app.post('/api/videos/subtitles', async (req, res) => {
   });
 });
 
+// Safely fetch a user-copied YouTube timedtext URL (json3 or XML)
+app.post('/api/videos/timedtext-url', async (req, res) => {
+  const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  if (!rawUrl) {
+    return res.status(400).json({ error: 'A YouTube timedtext URL is required.' });
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return res.status(400).json({ error: 'Invalid URL format.' });
+  }
+
+  const allowedHosts = new Set(['www.youtube.com', 'youtube.com']);
+  if (
+    parsed.protocol !== 'https:' ||
+    !allowedHosts.has(parsed.hostname) ||
+    parsed.pathname !== '/api/timedtext'
+  ) {
+    return res.status(400).json({
+      error: 'Only HTTPS https://www.youtube.com/api/timedtext?... URLs are accepted.',
+    });
+  }
+
+  try {
+    const resp = await fetch(parsed.toString(), {
+      method: 'GET',
+      redirect: 'error',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'application/json, text/xml, */*',
+      },
+      signal: AbortSignal.timeout(6000),
+    });
+
+    if (!resp.ok) {
+      return res.status(502).json({
+        error: `YouTube returned HTTP ${resp.status}. Signed timedtext URLs expire quickly—try toggling CC again or pasting the Response JSON3 directly.`,
+      });
+    }
+
+    const contentLength = Number(resp.headers.get('content-length') || 0);
+    if (contentLength > 2 * 1024 * 1024) {
+      return res.status(413).json({ error: 'Subtitle response exceeds 2 MB limit.' });
+    }
+
+    const body = await resp.text();
+    if (body.length > 2 * 1024 * 1024) {
+      return res.status(413).json({ error: 'Subtitle response exceeds 2 MB limit.' });
+    }
+
+    if (!body.trim()) {
+      return res.status(422).json({
+        error:
+          'YouTube returned an empty response for that timedtext URL (likely expired or tied to your browser session). In DevTools, click the timedtext request → Response tab, copy the JSON3 text, and paste it here directly.',
+      });
+    }
+
+    return res.json({ raw: body });
+  } catch (err: any) {
+    return res.status(502).json({
+      error:
+        err?.message ||
+        'Could not fetch that timedtext URL. Try copying the Response JSON3 body directly from DevTools instead.',
+    });
+  }
+});
+
 // Translate a batch of real subtitle lines (used for on-demand / imported SRT/VTT translation)
 app.post('/api/ai/translate', async (req, res) => {
   const lines = req.body?.lines;

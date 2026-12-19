@@ -343,14 +343,14 @@ export default function App() {
                     className="px-3.5 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-xl transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
                   >
                     <FileText className="w-3.5 h-3.5" />
-                    <span>Import SRT / Transcript</span>
+                    <span>Import SRT / JSON3</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setSrtGuideOpen(true)}
                     className="text-xs font-medium text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors whitespace-nowrap"
                   >
-                    How to add SRT?
+                    How to add SRT / JSON3?
                   </button>
                 </div>
 

@@ -9,13 +9,161 @@ function parseTimestamp(raw: string): number | null {
   return null;
 }
 
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)));
+}
+
 /**
- * Deterministic (non-AI) parser for SRT, WebVTT, YouTube "Show transcript"
- * copy-paste output, or plain French lines.
+ * Parse YouTube's internal json3 subtitle format:
+ * { events: [{ tStartMs, dDurationMs, segs: [{ utf8: "..." }] }] }
+ */
+export function parseJson3Transcript(input: string | Record<string, unknown>): SubtitleItem[] | null {
+  let data: any;
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
+    try {
+      data = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  } else {
+    data = input;
+  }
+
+  const events = Array.isArray(data?.events) ? data.events : null;
+  if (!events) return null;
+
+  const items: SubtitleItem[] = [];
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (!ev || !Array.isArray(ev.segs)) continue;
+
+    const text = ev.segs
+      .map((seg: any) => (typeof seg?.utf8 === 'string' ? seg.utf8 : ''))
+      .join('')
+      .replace(/\r?\n/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (!text) continue;
+
+    const startMs = typeof ev.tStartMs === 'number' && Number.isFinite(ev.tStartMs) ? ev.tStartMs : 0;
+    const durMs =
+      typeof ev.dDurationMs === 'number' && Number.isFinite(ev.dDurationMs) && ev.dDurationMs > 0
+        ? ev.dDurationMs
+        : 3000;
+
+    const startTime = Math.max(0, startMs / 1000);
+    const endTime = Math.max(startTime + 0.5, (startMs + durMs) / 1000);
+
+    items.push({
+      id: items.length + 1,
+      startTime,
+      endTime,
+      french: decodeHtmlEntities(text),
+      english: '',
+    });
+  }
+
+  return items;
+}
+
+/**
+ * Parse YouTube timedtext XML (srv3 `<p t="ms" d="ms">` or classic `<text start="s" dur="s">`).
+ */
+export function parseTimedtextXml(xml: string): SubtitleItem[] {
+  const results: SubtitleItem[] = [];
+
+  const pRegex = /<p\s+[^>]*t="(\d+)"[^>]*d="(\d+)"[^>]*>([\s\S]*?)<\/p>/g;
+  let match: RegExpExecArray | null;
+  while ((match = pRegex.exec(xml)) !== null) {
+    const startMs = parseInt(match[1], 10);
+    const durMs = parseInt(match[2], 10);
+    const inner = match[3];
+    let text = '';
+    const sRegex = /<s[^>]*>([^<]*)<\/s>/g;
+    let sMatch: RegExpExecArray | null;
+    while ((sMatch = sRegex.exec(inner)) !== null) {
+      text += sMatch[1];
+    }
+    if (!text) {
+      text = inner.replace(/<[^>]+>/g, '');
+    }
+    const clean = decodeHtmlEntities(text).replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+
+    const startTime = Math.max(0, startMs / 1000);
+    const endTime = Math.max(startTime + 0.5, (startMs + durMs) / 1000);
+    results.push({
+      id: results.length + 1,
+      startTime,
+      endTime,
+      french: clean,
+      english: '',
+    });
+  }
+
+  if (results.length > 0) return results;
+
+  const textRegex = /<text\s+start="([\d.]+)"(?:\s+dur="([\d.]+)")?[^>]*>([\s\S]*?)<\/text>/g;
+  while ((match = textRegex.exec(xml)) !== null) {
+    const startTime = Math.max(0, parseFloat(match[1]));
+    const dur = match[2] ? parseFloat(match[2]) : 3;
+    const clean = decodeHtmlEntities(match[3].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+
+    results.push({
+      id: results.length + 1,
+      startTime,
+      endTime: Math.max(startTime + 0.5, startTime + (Number.isFinite(dur) ? dur : 3)),
+      french: clean,
+      english: '',
+    });
+  }
+
+  return results;
+}
+
+export function isYoutubeTimedtextUrl(input: string): boolean {
+  const trimmed = input.trim();
+  if (!trimmed.startsWith('https://')) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const allowedHosts = new Set(['www.youtube.com', 'youtube.com']);
+    return parsed.protocol === 'https:' && allowedHosts.has(parsed.hostname) && parsed.pathname === '/api/timedtext';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Deterministic (non-AI) parser for YouTube json3, timedtext XML, SRT, WebVTT,
+ * YouTube "Show transcript" copy-paste output, or plain French lines.
  */
 export function parseTranscriptText(rawText: string): SubtitleItem[] {
   const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
   if (!normalized) return [];
+
+  // 0. YouTube json3 format
+  const json3Items = parseJson3Transcript(normalized);
+  if (json3Items && json3Items.length > 0) {
+    return json3Items;
+  }
+
+  // 0b. YouTube timedtext XML (srv3 or classic)
+  if (normalized.includes('<timedtext') || normalized.includes('<transcript') || /<p\s+[^>]*t="\d+"/.test(normalized)) {
+    const xmlItems = parseTimedtextXml(normalized);
+    if (xmlItems.length > 0) return xmlItems;
+  }
 
   // 1. SRT / WebVTT cues (contains "-->")
   if (normalized.includes('-->')) {
