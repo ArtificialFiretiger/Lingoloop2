@@ -4,7 +4,7 @@ import path from 'path';
 import fs from 'fs/promises';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import {
   YoutubeTranscript,
   YoutubeTranscriptDisabledError,
@@ -294,6 +294,70 @@ function normalizeTranscriptToSeconds(
     .filter((item) => item.french.length > 0);
 }
 
+function extractReadableAiError(err: any): string {
+  const raw = typeof err?.message === 'string' ? err.message : '';
+  if (!raw) return 'Translation service is temporarily unavailable. Please try again.';
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.error?.message === 'string' && parsed.error.message.trim()) {
+      return parsed.error.message.trim();
+    }
+  } catch {
+    // not a JSON-wrapped error message
+  }
+  return raw;
+}
+
+function isTransientAiError(err: any): boolean {
+  const status = Number(err?.status ?? err?.code ?? 0);
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const msg = String(err?.message || '');
+  return /\b(429|500|502|503|504|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|try again)\b/i.test(msg);
+}
+
+async function callGeminiJson<T>(
+  input: string,
+  schema: Record<string, unknown>
+): Promise<T> {
+  const models = ['gemini-3.5-flash-lite', 'gemini-helium'];
+  let lastError: any = null;
+
+  for (const model of models) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const interaction = await ai.interactions.create({
+          model,
+          input,
+          store: false,
+          generation_config: { thinking_level: 'minimal' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema,
+          },
+        });
+        const text = interaction.output_text?.trim() || '';
+        if (!text) {
+          throw new Error('Empty response from translation service.');
+        }
+        return JSON.parse(text) as T;
+      } catch (err: any) {
+        lastError = err;
+        if (!isTransientAiError(err)) {
+          throw err;
+        }
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+      }
+    }
+  }
+
+  throw lastError || new Error('Translation service is temporarily busy. Please try again.');
+}
+
 async function translateLinesWithGemini(
   frenchLines: string[]
 ): Promise<{ translations: string[]; summary: string }> {
@@ -306,31 +370,25 @@ async function translateLinesWithGemini(
 Preserve the exact order and count (${batchLines.length} lines). Also write a 1-2 sentence English summary of what the video covers.
 Return JSON with:
 - translations: array of exactly ${batchLines.length} English strings
-- summary: short English summary`;
+- summary: short English summary
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: {
-      parts: [{ text: prompt }, { text: JSON.stringify(batchLines) }],
-    },
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          translations: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
-          summary: { type: Type.STRING },
-        },
+Lines:
+${JSON.stringify(batchLines)}`;
+
+  const parsed = await callGeminiJson<{ translations?: unknown; summary?: unknown }>(prompt, {
+    type: 'object',
+    properties: {
+      translations: {
+        type: 'array',
+        items: { type: 'string' },
       },
+      summary: { type: 'string' },
     },
+    required: ['translations', 'summary'],
   });
 
-  const parsed = JSON.parse(response.text || '{}');
   return {
-    translations: Array.isArray(parsed.translations) ? parsed.translations : [],
+    translations: Array.isArray(parsed.translations) ? parsed.translations.map(String) : [],
     summary: typeof parsed.summary === 'string' ? parsed.summary : '',
   };
 }
@@ -664,7 +722,7 @@ apiRouter.post('/ai/translate', async (req, res) => {
     return res.json(result);
   } catch (err: any) {
     return res.status(502).json({
-      error: err?.message || 'Failed to translate subtitles.',
+      error: extractReadableAiError(err),
     });
   }
 });
@@ -688,30 +746,22 @@ Return a JSON object containing:
 - exampleSentence: example sentence in French with English translation
 - nuance: explanation of idiomatic or contextual usage in this sentence`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            word: { type: Type.STRING },
-            lemma: { type: Type.STRING },
-            ipa: { type: Type.STRING },
-            partOfSpeech: { type: Type.STRING },
-            definition: { type: Type.STRING },
-            exampleSentence: { type: Type.STRING },
-            nuance: { type: Type.STRING },
-          },
-        },
+    const data = await callGeminiJson<Record<string, unknown>>(prompt, {
+      type: 'object',
+      properties: {
+        word: { type: 'string' },
+        lemma: { type: 'string' },
+        ipa: { type: 'string' },
+        partOfSpeech: { type: 'string' },
+        definition: { type: 'string' },
+        exampleSentence: { type: 'string' },
+        nuance: { type: 'string' },
       },
+      required: ['word', 'lemma', 'definition'],
     });
-
-    const data = JSON.parse(response.text || '{}');
     return res.json(data);
   } catch (err: any) {
-    return res.status(502).json({ error: err?.message || 'Failed to lookup word.' });
+    return res.status(502).json({ error: extractReadableAiError(err) });
   }
 });
 
@@ -732,34 +782,26 @@ Return a JSON array of 3 questions. Each question must have:
 - correctAnswerIndex: number (0 to 3)
 - explanation: English explanation of the correct answer`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              id: { type: Type.INTEGER },
-              question: { type: Type.STRING },
-              options: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-              correctAnswerIndex: { type: Type.INTEGER },
-              explanation: { type: Type.STRING },
-            },
+    const quiz = await callGeminiJson<unknown[]>(prompt, {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'integer' },
+          question: { type: 'string' },
+          options: {
+            type: 'array',
+            items: { type: 'string' },
           },
+          correctAnswerIndex: { type: 'integer' },
+          explanation: { type: 'string' },
         },
+        required: ['id', 'question', 'options', 'correctAnswerIndex', 'explanation'],
       },
     });
-
-    const quiz = JSON.parse(response.text || '[]');
     return res.json(quiz);
   } catch (err: any) {
-    return res.status(502).json({ error: err?.message || 'Failed to generate quiz.' });
+    return res.status(502).json({ error: extractReadableAiError(err) });
   }
 });
 

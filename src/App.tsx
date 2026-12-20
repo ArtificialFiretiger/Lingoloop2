@@ -79,6 +79,7 @@ export default function App() {
   const [subtitleError, setSubtitleError] = useState<string | null>(null);
   const [subtitleErrorCode, setSubtitleErrorCode] = useState<SubtitleErrorCode | null>(null);
   const [saveWarning, setSaveWarning] = useState<string | null>(null);
+  const [translateError, setTranslateError] = useState<string | null>(null);
   const [summary, setSummary] = useState('');
 
   const [currentTime, setCurrentTime] = useState(0);
@@ -241,6 +242,7 @@ export default function App() {
       setCurrentVideoId(video.id);
       currentVideoIdRef.current = video.id;
       setSaveWarning(null);
+      setTranslateError(null);
       setCurrentTime(0);
 
       if (!forceRefetch && Array.isArray(video.subtitles) && video.subtitles.length > 0) {
@@ -424,15 +426,22 @@ export default function App() {
     if (missing.length === 0) return;
 
     setTranslating(true);
+    setTranslateError(null);
     try {
       const res = await fetch(apiUrl('/api/ai/translate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lines: missing.map((m) => m.french) }),
       });
-      if (!res.ok) return;
-      const data = await res.json();
-      const translations: string[] = Array.isArray(data.translations) ? data.translations : [];
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setTranslateError(
+          (data && typeof data.error === 'string' && data.error) ||
+            `Translation failed (HTTP ${res.status}). Please try again.`
+        );
+        return;
+      }
+      const translations: string[] = Array.isArray(data?.translations) ? data.translations : [];
       const translationMap = new Map<number, string>();
       missing.forEach((m, i) => {
         if (translations[i]) translationMap.set(m.id, translations[i]);
@@ -441,11 +450,11 @@ export default function App() {
       const updatedSubs = subtitlesRef.current.map((s) =>
         translationMap.has(s.id) ? { ...s, english: translationMap.get(s.id)! } : s
       );
-      const updatedSummary = data.summary || summaryRef.current;
+      const updatedSummary = data?.summary || summaryRef.current;
 
       if (currentVideoIdRef.current === activeId) {
         setSubtitles(updatedSubs);
-        if (data.summary) setSummary(updatedSummary);
+        if (data?.summary) setSummary(updatedSummary);
       }
 
       await persistSubtitles(
@@ -455,6 +464,8 @@ export default function App() {
         subtitleLangRef.current || 'fr',
         updatedSummary
       );
+    } catch (err: any) {
+      setTranslateError(err?.message || 'Unable to reach translation service.');
     } finally {
       setTranslating(false);
     }
@@ -464,6 +475,7 @@ export default function App() {
     const activeId = currentVideoIdRef.current;
     if (!activeId || !item.french.trim()) return;
 
+    setTranslateError(null);
     setTranslatingIds((prev) => {
       const next = new Set(prev);
       next.add(item.id);
@@ -475,10 +487,19 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lines: [item.french] }),
       });
-      if (!res.ok) return;
-      const data = await res.json();
-      const translated = Array.isArray(data.translations) ? data.translations[0] : '';
-      if (!translated) return;
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setTranslateError(
+          (data && typeof data.error === 'string' && data.error) ||
+            `Translation failed (HTTP ${res.status}). Please try again.`
+        );
+        return;
+      }
+      const translated = Array.isArray(data?.translations) ? data.translations[0] : '';
+      if (!translated) {
+        setTranslateError('No translation was returned for this line.');
+        return;
+      }
 
       const updatedSubs = subtitlesRef.current.map((s) =>
         s.id === item.id ? { ...s, english: translated } : s
@@ -495,6 +516,8 @@ export default function App() {
         subtitleLangRef.current || 'fr',
         summaryRef.current
       );
+    } catch (err: any) {
+      setTranslateError(err?.message || 'Unable to reach translation service.');
     } finally {
       setTranslatingIds((prev) => {
         const next = new Set(prev);
@@ -563,6 +586,22 @@ export default function App() {
           <div className="px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
             <span>{saveWarning}</span>
+          </div>
+        )}
+
+        {translateError && (
+          <div className="px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span className="break-words">{translateError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTranslateError(null)}
+              className="text-amber-800 dark:text-amber-200 font-semibold hover:underline shrink-0"
+            >
+              Dismiss
+            </button>
           </div>
         )}
 

@@ -482,7 +482,7 @@ function getAppConfig() {
 
     $config = array(
         'GEMINI_API_KEY' => '',
-        'GEMINI_MODEL' => 'gemini-2.5-flash',
+        'GEMINI_MODEL' => 'gemini-3.5-flash-lite',
     );
 
     $envKey = getenv('GEMINI_API_KEY');
@@ -545,12 +545,19 @@ function callGeminiJson($promptParts, $responseSchema) {
         ));
     }
 
-    $model = preg_replace('/[^a-zA-Z0-9._-]/', '', $cfg['GEMINI_MODEL']);
-    if ($model === '') {
-        $model = 'gemini-2.5-flash';
+    $primaryModel = preg_replace('/[^a-zA-Z0-9._-]/', '', $cfg['GEMINI_MODEL']);
+    if ($primaryModel === '' || $primaryModel === 'gemini-2.5-flash') {
+        $primaryModel = 'gemini-3.5-flash-lite';
     }
 
-    $url = 'https://generativelanguage.googleapis.com/v1beta/models/' . $model . ':generateContent';
+    $candidates = array($primaryModel);
+    if ($primaryModel !== 'gemini-3.5-flash-lite') {
+        $candidates[] = 'gemini-3.5-flash-lite';
+    }
+    if ($primaryModel !== 'gemini-3.8-flash') {
+        $candidates[] = 'gemini-3.8-flash';
+    }
+
     $payload = array(
         'contents' => array(
             array(
@@ -562,39 +569,63 @@ function callGeminiJson($promptParts, $responseSchema) {
             'responseSchema' => $responseSchema,
         ),
     );
+    $encodedPayload = json_encode($payload);
 
-    $resp = httpRequest(
-        $url,
-        'POST',
-        array(
-            'Content-Type: application/json',
-            'x-goog-api-key: ' . $cfg['GEMINI_API_KEY'],
-        ),
-        json_encode($payload),
-        25,
-        2097152,
-        false
-    );
+    $lastMsg = 'Gemini API request failed.';
+    $lastStatus = 502;
 
-    if (!$resp['ok']) {
-        $msg = 'Gemini API request failed (HTTP ' . $resp['status'] . ').';
-        $errData = json_decode($resp['body'], true);
-        if (is_array($errData) && isset($errData['error']['message']) && is_string($errData['error']['message'])) {
-            $msg = $errData['error']['message'];
+    foreach ($candidates as $model) {
+        $url = 'https://generativelanguage.googleapis.com/v1beta/models/' . $model . ':generateContent';
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            $resp = httpRequest(
+                $url,
+                'POST',
+                array(
+                    'Content-Type: application/json',
+                    'x-goog-api-key: ' . $cfg['GEMINI_API_KEY'],
+                ),
+                $encodedPayload,
+                25,
+                2097152,
+                false
+            );
+
+            if ($resp['ok']) {
+                $data = json_decode($resp['body'], true);
+                $text = '';
+                if (isset($data['candidates'][0]['content']['parts'][0]['text']) && is_string($data['candidates'][0]['content']['parts'][0]['text'])) {
+                    $text = $data['candidates'][0]['content']['parts'][0]['text'];
+                }
+                $parsed = json_decode($text, true);
+                if (!is_array($parsed)) {
+                    sendJson(502, array('error' => 'Received unexpected response format from Gemini API.'));
+                }
+                return $parsed;
+            }
+
+            $lastStatus = $resp['status'];
+            $lastMsg = 'Gemini API request failed (HTTP ' . $resp['status'] . ').';
+            $errData = json_decode($resp['body'], true);
+            if (is_array($errData) && isset($errData['error']['message']) && is_string($errData['error']['message'])) {
+                $lastMsg = $errData['error']['message'];
+            }
+
+            $isRetryable = ($resp['status'] === 429 || $resp['status'] === 500 || $resp['status'] === 502 || $resp['status'] === 503 || $resp['status'] === 504);
+            $isModelNotFound = ($resp['status'] === 404);
+
+            if ($isModelNotFound) {
+                break;
+            }
+            if (!$isRetryable) {
+                sendJson(502, array('error' => $lastMsg));
+            }
+            if ($attempt === 0) {
+                usleep(600000);
+            }
         }
-        sendJson(502, array('error' => $msg));
     }
 
-    $data = json_decode($resp['body'], true);
-    $text = '';
-    if (isset($data['candidates'][0]['content']['parts'][0]['text']) && is_string($data['candidates'][0]['content']['parts'][0]['text'])) {
-        $text = $data['candidates'][0]['content']['parts'][0]['text'];
-    }
-    $parsed = json_decode($text, true);
-    if (!is_array($parsed)) {
-        sendJson(502, array('error' => 'Received unexpected response format from Gemini API.'));
-    }
-    return $parsed;
+    sendJson($lastStatus === 429 ? 429 : 502, array('error' => $lastMsg));
 }
 
 // ---------- Dispatch Routes ----------
@@ -968,6 +999,7 @@ if ($method === 'POST' && $route === '/ai/translate') {
                 ),
                 'summary' => array('type' => 'STRING'),
             ),
+            'required' => array('translations', 'summary'),
         )
     );
 
