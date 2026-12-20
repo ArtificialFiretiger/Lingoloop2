@@ -1,0 +1,1058 @@
+<?php
+/**
+ * CinéFrançais PHP API backend (PHP 7.4+ / 8.x, zero Composer dependencies).
+ * Mirrors the Express routes in server.ts for subdirectory PHP deployments
+ * such as https://www.artificialfiretiger.com/lingo/api/...
+ */
+
+error_reporting(E_ALL);
+ini_set('display_errors', '0');
+
+header('Content-Type: application/json; charset=utf-8');
+header('X-Content-Type-Options: nosniff');
+header('Cache-Control: no-store');
+
+if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(204);
+    exit;
+}
+
+define('DATA_DIR', dirname(__DIR__) . '/data');
+define('LIBRARY_FILE', DATA_DIR . '/library.json');
+define('MAX_BODY_BYTES', 5 * 1024 * 1024);
+define('MAX_SUBTITLE_LINES', 5000);
+define('MAX_LINE_LENGTH', 2000);
+define('MAX_TIMEDTEXT_BYTES', 2 * 1024 * 1024);
+
+function sendJson($status, $payload) {
+    http_response_code($status);
+    $json = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    if ($json === false) {
+        http_response_code(500);
+        echo '{"error":"Failed to encode JSON response."}';
+    } else {
+        echo $json;
+    }
+    exit;
+}
+
+function readJsonBody() {
+    $contentLength = isset($_SERVER['CONTENT_LENGTH']) ? (int)$_SERVER['CONTENT_LENGTH'] : 0;
+    if ($contentLength > MAX_BODY_BYTES) {
+        sendJson(413, array('error' => 'Request body exceeds 5 MB limit.'));
+    }
+
+    $raw = file_get_contents('php://input', false, null, 0, MAX_BODY_BYTES + 1);
+    if ($raw === false) {
+        return array();
+    }
+    if (strlen($raw) > MAX_BODY_BYTES) {
+        sendJson(413, array('error' => 'Request body exceeds 5 MB limit.'));
+    }
+    if (trim($raw) === '') {
+        return array();
+    }
+
+    $decoded = json_decode($raw, true);
+    if (!is_array($decoded)) {
+        sendJson(400, array('error' => 'Invalid JSON request body.'));
+    }
+    return $decoded;
+}
+
+function extractRoute() {
+    $uri = isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '/';
+    $path = parse_url($uri, PHP_URL_PATH);
+    if (!is_string($path)) {
+        $path = '/';
+    }
+
+    $apiPos = strpos($path, '/api/');
+    if ($apiPos !== false) {
+        $route = substr($path, $apiPos + 4);
+    } elseif (substr($path, -4) === '/api') {
+        $route = '/';
+    } else {
+        $route = $path;
+    }
+
+    if (strpos($route, '/index.php') === 0) {
+        $route = substr($route, 10);
+    }
+
+    $route = '/' . trim($route, '/');
+    return $route;
+}
+
+function extractVideoId($input) {
+    if (!is_string($input)) {
+        return null;
+    }
+    $trimmed = trim($input);
+    if (preg_match('/^[\w-]{11}$/', $trimmed)) {
+        return $trimmed;
+    }
+
+    $patterns = array(
+        '/(?:youtube\.com\/watch\?(?:.*&)?v=)([\w-]{11})/',
+        '/(?:youtu\.be\/)([\w-]{11})/',
+        '/(?:youtube\.com\/embed\/)([\w-]{11})/',
+        '/(?:youtube\.com\/shorts\/)([\w-]{11})/',
+        '/(?:youtube\.com\/live\/)([\w-]{11})/',
+    );
+    foreach ($patterns as $pattern) {
+        if (preg_match($pattern, $trimmed, $matches)) {
+            return $matches[1];
+        }
+    }
+    return null;
+}
+
+function substrSafe($text, $limit) {
+    if (function_exists('mb_substr')) {
+        return mb_substr($text, 0, $limit, 'UTF-8');
+    }
+    return substr($text, 0, $limit);
+}
+
+function decodeHtmlText($text) {
+    $decoded = html_entity_decode((string)$text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $decoded = preg_replace('/\s+/u', ' ', $decoded);
+    return trim((string)$decoded);
+}
+
+function inferLevel($title, $desc) {
+    $combined = strtolower($title . ' ' . $desc);
+    if (preg_match('/\b(a1|a2|beginner|débutant|debutant|facile|easy|slow)\b/u', $combined)) {
+        return 'Débutant';
+    }
+    if (preg_match('/\b(c1|c2|avancé|avance|advanced|documentaire|philosophie|débat|debat)\b/u', $combined)) {
+        return 'Avancé';
+    }
+    if (preg_match('/\b(b1|b2|intermediate|intermédiaire|intermediaire|innerfrench|actualit)\b/u', $combined)) {
+        return 'Intermédiaire';
+    }
+    return 'Tous niveaux';
+}
+
+function ensureDataDir() {
+    if (!is_dir(DATA_DIR)) {
+        if (!@mkdir(DATA_DIR, 0755, true) && !is_dir(DATA_DIR)) {
+            return false;
+        }
+    }
+    $htaccess = DATA_DIR . '/.htaccess';
+    if (!file_exists($htaccess)) {
+        @file_put_contents(
+            $htaccess,
+            "Options -Indexes\n<IfModule mod_authz_core.c>\n  Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n  Order allow,deny\n  Deny from all\n</IfModule>\n"
+        );
+    }
+    return true;
+}
+
+function readLibrary() {
+    if (!file_exists(LIBRARY_FILE)) {
+        return array();
+    }
+    $fp = @fopen(LIBRARY_FILE, 'rb');
+    if (!$fp) {
+        return array();
+    }
+    @flock($fp, LOCK_SH);
+    $raw = stream_get_contents($fp);
+    @flock($fp, LOCK_UN);
+    fclose($fp);
+
+    if ($raw === false || trim($raw) === '') {
+        return array();
+    }
+    $parsed = json_decode($raw, true);
+    if (!is_array($parsed)) {
+        return array();
+    }
+
+    $result = array();
+    foreach ($parsed as $item) {
+        if (is_array($item) && isset($item['id']) && is_string($item['id'])) {
+            $result[] = $item;
+        }
+    }
+    return $result;
+}
+
+function writeLibrary($videos) {
+    if (!ensureDataDir()) {
+        sendJson(500, array('error' => 'Server data/ directory is not writable. Check folder permissions.'));
+    }
+
+    $encoded = json_encode(array_values($videos), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    if ($encoded === false) {
+        sendJson(500, array('error' => 'Failed to serialize library data.'));
+    }
+
+    $tmpFile = LIBRARY_FILE . '.tmp.' . getmypid();
+    $fp = @fopen($tmpFile, 'wb');
+    if (!$fp) {
+        sendJson(500, array('error' => 'Could not write to data/library.json. Check folder permissions.'));
+    }
+
+    @flock($fp, LOCK_EX);
+    $written = fwrite($fp, $encoded);
+    fflush($fp);
+    @flock($fp, LOCK_UN);
+    fclose($fp);
+
+    if ($written === false || !@rename($tmpFile, LIBRARY_FILE)) {
+        @unlink($tmpFile);
+        sendJson(500, array('error' => 'Could not finalize write to data/library.json.'));
+    }
+}
+
+function sanitizeSubtitles($raw) {
+    if (!is_array($raw)) {
+        return array();
+    }
+
+    $items = array();
+    $count = min(count($raw), MAX_SUBTITLE_LINES);
+    for ($i = 0; $i < $count; $i++) {
+        $entry = $raw[$i];
+        if (!is_array($entry)) {
+            continue;
+        }
+        $french = isset($entry['french']) && is_string($entry['french'])
+            ? substrSafe(trim($entry['french']), MAX_LINE_LENGTH)
+            : '';
+        if ($french === '') {
+            continue;
+        }
+        $english = isset($entry['english']) && is_string($entry['english'])
+            ? substrSafe(trim($entry['english']), MAX_LINE_LENGTH)
+            : '';
+
+        $startRaw = isset($entry['startTime']) ? (float)$entry['startTime'] : -1.0;
+        $endRaw = isset($entry['endTime']) ? (float)$entry['endTime'] : -1.0;
+        $startTime = is_finite($startRaw) && $startRaw >= 0 ? $startRaw : (float)(count($items) * 4);
+        $endTime = is_finite($endRaw) && $endRaw > $startTime ? $endRaw : $startTime + 3.0;
+
+        $id = count($items) + 1;
+        if (isset($entry['id']) && is_numeric($entry['id']) && (int)$entry['id'] > 0 && (float)$entry['id'] == (int)$entry['id']) {
+            $id = (int)$entry['id'];
+        }
+
+        $items[] = array(
+            'id' => $id,
+            'startTime' => $startTime,
+            'endTime' => $endTime,
+            'french' => $french,
+            'english' => $english,
+        );
+    }
+    return $items;
+}
+
+function httpRequest($url, $method = 'GET', $headers = array(), $body = null, $timeoutSeconds = 8, $maxBytes = 2097152, $allowRedirects = true) {
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        if ($ch === false) {
+            return array('ok' => false, 'status' => 0, 'body' => '', 'error' => 'Failed to initialize HTTP client.');
+        }
+
+        $responseBody = '';
+        $overflow = false;
+
+        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
+        curl_setopt($ch, CURLOPT_TIMEOUT, $timeoutSeconds);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, min(5, $timeoutSeconds));
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, $allowRedirects);
+        if ($allowRedirects) {
+            curl_setopt($ch, CURLOPT_MAXREDIRS, 3);
+        }
+        if (!empty($headers)) {
+            curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+        }
+        if ($body !== null) {
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+        }
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $chunk) use (&$responseBody, &$overflow, $maxBytes) {
+            if (strlen($responseBody) + strlen($chunk) > $maxBytes) {
+                $overflow = true;
+                return 0;
+            }
+            $responseBody .= $chunk;
+            return strlen($chunk);
+        });
+
+        $success = curl_exec($ch);
+        $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlError = curl_error($ch);
+        curl_close($ch);
+
+        if ($overflow) {
+            return array('ok' => false, 'status' => 413, 'body' => '', 'error' => 'Response exceeds size limit.', 'overflow' => true);
+        }
+        if ($success === false) {
+            return array('ok' => false, 'status' => $status, 'body' => '', 'error' => $curlError !== '' ? $curlError : 'HTTP request failed.');
+        }
+        return array('ok' => ($status >= 200 && $status < 300), 'status' => $status, 'body' => $responseBody, 'error' => '');
+    }
+
+    $headerString = implode("\r\n", $headers);
+    $httpOpts = array(
+        'method' => $method,
+        'header' => $headerString,
+        'timeout' => $timeoutSeconds,
+        'ignore_errors' => true,
+        'follow_location' => $allowRedirects ? 1 : 0,
+        'max_redirects' => $allowRedirects ? 3 : 0,
+    );
+    if ($body !== null) {
+        $httpOpts['content'] = $body;
+    }
+    $context = stream_context_create(array('http' => $httpOpts));
+    $responseBody = @file_get_contents($url, false, $context, 0, $maxBytes + 1);
+    $status = 0;
+    if (isset($http_response_header) && is_array($http_response_header)) {
+        foreach ($http_response_header as $hdr) {
+            if (preg_match('/^HTTP\/\S+\s+(\d{3})/', $hdr, $m)) {
+                $status = (int)$m[1];
+            }
+        }
+    }
+    if ($responseBody === false) {
+        return array('ok' => false, 'status' => $status, 'body' => '', 'error' => 'HTTP request failed.');
+    }
+    if (strlen($responseBody) > $maxBytes) {
+        return array('ok' => false, 'status' => 413, 'body' => '', 'error' => 'Response exceeds size limit.', 'overflow' => true);
+    }
+    return array('ok' => ($status >= 200 && $status < 300), 'status' => $status, 'body' => $responseBody, 'error' => '');
+}
+
+function fetchYoutubeOEmbed($videoId) {
+    $oembedUrl = 'https://www.youtube.com/oembed?url=' . rawurlencode('https://www.youtube.com/watch?v=' . $videoId) . '&format=json';
+    $resp = httpRequest($oembedUrl, 'GET', array('Accept: application/json'), null, 6, 524288, true);
+    if (!$resp['ok']) {
+        if ($resp['status'] === 404 || $resp['status'] === 400 || $resp['status'] === 401 || $resp['status'] === 403) {
+            return array('error' => 'NOT_FOUND');
+        }
+        return array('error' => 'NETWORK');
+    }
+
+    $meta = json_decode($resp['body'], true);
+    if (!is_array($meta)) {
+        return array('error' => 'NETWORK');
+    }
+
+    $title = isset($meta['title']) && is_string($meta['title']) && trim($meta['title']) !== ''
+        ? trim($meta['title'])
+        : 'YouTube Video (' . $videoId . ')';
+    $channel = isset($meta['author_name']) && is_string($meta['author_name']) && trim($meta['author_name']) !== ''
+        ? trim($meta['author_name'])
+        : 'YouTube Creator';
+    $thumbnail = isset($meta['thumbnail_url']) && is_string($meta['thumbnail_url']) && strpos($meta['thumbnail_url'], 'https://') === 0
+        ? $meta['thumbnail_url']
+        : 'https://i.ytimg.com/vi/' . $videoId . '/hqdefault.jpg';
+
+    return array(
+        'title' => $title,
+        'channel' => $channel,
+        'thumbnail' => $thumbnail,
+    );
+}
+
+function isAllowedYoutubeTimedtextUrl($rawUrl) {
+    $parsed = parse_url($rawUrl);
+    if (!is_array($parsed)) {
+        return false;
+    }
+    if (isset($parsed['user']) || isset($parsed['pass']) || isset($parsed['port'])) {
+        return false;
+    }
+    $scheme = isset($parsed['scheme']) ? strtolower($parsed['scheme']) : '';
+    $host = isset($parsed['host']) ? strtolower($parsed['host']) : '';
+    $path = isset($parsed['path']) ? $parsed['path'] : '';
+
+    return $scheme === 'https'
+        && ($host === 'www.youtube.com' || $host === 'youtube.com')
+        && $path === '/api/timedtext';
+}
+
+function parseYoutubeCaptionPayload($rawBody) {
+    $trimmed = ltrim($rawBody);
+    if ($trimmed === '') {
+        return array();
+    }
+
+    // json3 format
+    if (substr($trimmed, 0, 1) === '{') {
+        $data = json_decode($trimmed, true);
+        if (!is_array($data) || !isset($data['events']) || !is_array($data['events'])) {
+            return array();
+        }
+        $items = array();
+        foreach ($data['events'] as $event) {
+            if (!is_array($event) || !isset($event['segs']) || !is_array($event['segs'])) {
+                continue;
+            }
+            $text = '';
+            foreach ($event['segs'] as $seg) {
+                if (is_array($seg) && isset($seg['utf8']) && is_string($seg['utf8'])) {
+                    $text .= $seg['utf8'];
+                }
+            }
+            $text = decodeHtmlText($text);
+            if ($text === '') {
+                continue;
+            }
+            $startMs = isset($event['tStartMs']) ? (float)$event['tStartMs'] : 0.0;
+            $durMs = isset($event['dDurationMs']) ? (float)$event['dDurationMs'] : 3000.0;
+            $startSec = max(0.0, $startMs / 1000.0);
+            $durSec = max(0.5, $durMs / 1000.0);
+            $items[] = array(
+                'id' => count($items) + 1,
+                'startTime' => $startSec,
+                'endTime' => $startSec + $durSec,
+                'french' => substrSafe($text, MAX_LINE_LENGTH),
+                'english' => '',
+            );
+            if (count($items) >= MAX_SUBTITLE_LINES) {
+                break;
+            }
+        }
+        return $items;
+    }
+
+    // YouTube XML timedtext (srv3 <p t="" d=""> or classic <text start="" dur="">)
+    $items = array();
+    if (preg_match_all('/<p\b[^>]*\bt="(\d+(?:\.\d+)?)"[^>]*?(?:\bd="(\d+(?:\.\d+)?)")?[^>]*>(.*?)<\/p>/is', $rawBody, $matches, PREG_SET_ORDER)) {
+        foreach ($matches as $m) {
+            $text = decodeHtmlText(strip_tags($m[3]));
+            if ($text === '') {
+                continue;
+            }
+            $startSec = max(0.0, ((float)$m[1]) / 1000.0);
+            $durSec = isset($m[2]) && $m[2] !== '' ? max(0.5, ((float)$m[2]) / 1000.0) : 3.0;
+            $items[] = array(
+                'id' => count($items) + 1,
+                'startTime' => $startSec,
+                'endTime' => $startSec + $durSec,
+                'french' => substrSafe($text, MAX_LINE_LENGTH),
+                'english' => '',
+            );
+            if (count($items) >= MAX_SUBTITLE_LINES) {
+                break;
+            }
+        }
+        return $items;
+    }
+
+    if (preg_match_all('/<text\b[^>]*\bstart="(\d+(?:\.\d+)?)"[^>]*?(?:\bdur="(\d+(?:\.\d+)?)")?[^>]*>(.*?)<\/text>/is', $rawBody, $matches, PREG_SET_ORDER)) {
+        foreach ($matches as $m) {
+            $text = decodeHtmlText(strip_tags($m[3]));
+            if ($text === '') {
+                continue;
+            }
+            $startSec = max(0.0, (float)$m[1]);
+            $durSec = isset($m[2]) && $m[2] !== '' ? max(0.5, (float)$m[2]) : 3.0;
+            $items[] = array(
+                'id' => count($items) + 1,
+                'startTime' => $startSec,
+                'endTime' => $startSec + $durSec,
+                'french' => substrSafe($text, MAX_LINE_LENGTH),
+                'english' => '',
+            );
+            if (count($items) >= MAX_SUBTITLE_LINES) {
+                break;
+            }
+        }
+    }
+
+    return $items;
+}
+
+function getAppConfig() {
+    static $config = null;
+    if ($config !== null) {
+        return $config;
+    }
+
+    $config = array(
+        'GEMINI_API_KEY' => '',
+        'GEMINI_MODEL' => 'gemini-2.5-flash',
+    );
+
+    $envKey = getenv('GEMINI_API_KEY');
+    if (is_string($envKey) && trim($envKey) !== '') {
+        $config['GEMINI_API_KEY'] = trim($envKey);
+    } elseif (isset($_ENV['GEMINI_API_KEY']) && trim((string)$_ENV['GEMINI_API_KEY']) !== '') {
+        $config['GEMINI_API_KEY'] = trim((string)$_ENV['GEMINI_API_KEY']);
+    }
+
+    $envModel = getenv('GEMINI_MODEL');
+    if (is_string($envModel) && trim($envModel) !== '') {
+        $config['GEMINI_MODEL'] = trim($envModel);
+    }
+
+    $configFile = __DIR__ . '/config.php';
+    if (file_exists($configFile)) {
+        $loaded = @include $configFile;
+        if (is_array($loaded)) {
+            if ($config['GEMINI_API_KEY'] === '' && isset($loaded['GEMINI_API_KEY']) && trim((string)$loaded['GEMINI_API_KEY']) !== '') {
+                $config['GEMINI_API_KEY'] = trim((string)$loaded['GEMINI_API_KEY']);
+            }
+            if (isset($loaded['GEMINI_MODEL']) && trim((string)$loaded['GEMINI_MODEL']) !== '') {
+                $config['GEMINI_MODEL'] = trim((string)$loaded['GEMINI_MODEL']);
+            }
+        }
+    }
+
+    if ($config['GEMINI_API_KEY'] === '') {
+        $envFile = dirname(__DIR__) . '/.env';
+        if (file_exists($envFile) && is_readable($envFile)) {
+            $lines = @file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+            if (is_array($lines)) {
+                foreach ($lines as $line) {
+                    $trimmed = trim($line);
+                    if ($trimmed === '' || substr($trimmed, 0, 1) === '#' || strpos($trimmed, '=') === false) {
+                        continue;
+                    }
+                    $parts = explode('=', $trimmed, 2);
+                    $name = trim($parts[0]);
+                    $val = trim($parts[1]);
+                    $val = trim($val, "\"'");
+                    if ($name === 'GEMINI_API_KEY' && $val !== '') {
+                        $config['GEMINI_API_KEY'] = $val;
+                    } elseif ($name === 'GEMINI_MODEL' && $val !== '') {
+                        $config['GEMINI_MODEL'] = $val;
+                    }
+                }
+            }
+        }
+    }
+
+    return $config;
+}
+
+function callGeminiJson($promptParts, $responseSchema) {
+    $cfg = getAppConfig();
+    if ($cfg['GEMINI_API_KEY'] === '') {
+        sendJson(503, array(
+            'error' => 'GEMINI_API_KEY is not configured on this PHP server. Copy api/config.example.php to api/config.php and add your key.',
+        ));
+    }
+
+    $model = preg_replace('/[^a-zA-Z0-9._-]/', '', $cfg['GEMINI_MODEL']);
+    if ($model === '') {
+        $model = 'gemini-2.5-flash';
+    }
+
+    $url = 'https://generativelanguage.googleapis.com/v1beta/models/' . $model . ':generateContent';
+    $payload = array(
+        'contents' => array(
+            array(
+                'parts' => $promptParts,
+            ),
+        ),
+        'generationConfig' => array(
+            'responseMimeType' => 'application/json',
+            'responseSchema' => $responseSchema,
+        ),
+    );
+
+    $resp = httpRequest(
+        $url,
+        'POST',
+        array(
+            'Content-Type: application/json',
+            'x-goog-api-key: ' . $cfg['GEMINI_API_KEY'],
+        ),
+        json_encode($payload),
+        25,
+        2097152,
+        false
+    );
+
+    if (!$resp['ok']) {
+        $msg = 'Gemini API request failed (HTTP ' . $resp['status'] . ').';
+        $errData = json_decode($resp['body'], true);
+        if (is_array($errData) && isset($errData['error']['message']) && is_string($errData['error']['message'])) {
+            $msg = $errData['error']['message'];
+        }
+        sendJson(502, array('error' => $msg));
+    }
+
+    $data = json_decode($resp['body'], true);
+    $text = '';
+    if (isset($data['candidates'][0]['content']['parts'][0]['text']) && is_string($data['candidates'][0]['content']['parts'][0]['text'])) {
+        $text = $data['candidates'][0]['content']['parts'][0]['text'];
+    }
+    $parsed = json_decode($text, true);
+    if (!is_array($parsed)) {
+        sendJson(502, array('error' => 'Received unexpected response format from Gemini API.'));
+    }
+    return $parsed;
+}
+
+// ---------- Dispatch Routes ----------
+
+$method = isset($_SERVER['REQUEST_METHOD']) ? strtoupper($_SERVER['REQUEST_METHOD']) : 'GET';
+$route = extractRoute();
+
+// GET /api/library
+if ($method === 'GET' && $route === '/library') {
+    $videos = readLibrary();
+    sendJson(200, array('videos' => $videos));
+}
+
+// POST /api/library/videos
+if ($method === 'POST' && $route === '/library/videos') {
+    $body = readJsonBody();
+    $input = isset($body['videoId']) ? $body['videoId'] : (isset($body['url']) ? $body['url'] : null);
+    $videoId = extractVideoId($input);
+    if ($videoId === null) {
+        sendJson(400, array('error' => 'Please provide a valid YouTube URL or 11-character video ID.'));
+    }
+
+    $videos = readLibrary();
+    foreach ($videos as $existing) {
+        if ($existing['id'] === $videoId) {
+            sendJson(200, array('video' => $existing, 'videos' => $videos));
+        }
+    }
+
+    $meta = fetchYoutubeOEmbed($videoId);
+    if (isset($meta['error'])) {
+        if ($meta['error'] === 'NOT_FOUND') {
+            sendJson(404, array('error' => 'This YouTube video was not found or cannot be embedded.'));
+        }
+        sendJson(502, array('error' => 'Could not verify video metadata from YouTube.'));
+    }
+
+    $channel = $meta['channel'];
+    $newVideo = array(
+        'id' => $videoId,
+        'title' => $meta['title'],
+        'channel' => $channel,
+        'duration' => '—',
+        'level' => inferLevel($meta['title'], ''),
+        'thumbnail' => $meta['thumbnail'],
+        'description' => 'Saved from ' . $channel . '.',
+        'tags' => array('YouTube', 'Français'),
+        'hasCaptions' => true,
+        'addedAt' => gmdate('Y-m-d\TH:i:s.000\Z'),
+        'subtitles' => array(),
+        'subtitleSource' => null,
+        'subtitleLanguage' => null,
+        'summary' => 'Saved from ' . $channel . '.',
+    );
+
+    array_unshift($videos, $newVideo);
+    writeLibrary($videos);
+    sendJson(201, array('video' => $newVideo, 'videos' => $videos));
+}
+
+// DELETE /api/library/videos/:videoId
+if ($method === 'DELETE' && preg_match('#^/library/videos/([^/]+)$#', $route, $m)) {
+    $videoId = extractVideoId(rawurldecode($m[1]));
+    if ($videoId === null) {
+        sendJson(400, array('error' => 'Invalid YouTube video ID.'));
+    }
+
+    $videos = readLibrary();
+    $nextVideos = array();
+    foreach ($videos as $v) {
+        if ($v['id'] !== $videoId) {
+            $nextVideos[] = $v;
+        }
+    }
+    writeLibrary($nextVideos);
+    sendJson(200, array('videos' => $nextVideos));
+}
+
+// PUT /api/library/videos/:videoId/subtitles
+if ($method === 'PUT' && preg_match('#^/library/videos/([^/]+)/subtitles$#', $route, $m)) {
+    $videoId = extractVideoId(rawurldecode($m[1]));
+    if ($videoId === null) {
+        sendJson(400, array('error' => 'Invalid YouTube video ID.'));
+    }
+
+    $body = readJsonBody();
+    $subtitles = sanitizeSubtitles(isset($body['subtitles']) ? $body['subtitles'] : null);
+    if (count($subtitles) === 0) {
+        sendJson(400, array('error' => 'Subtitles list cannot be empty.'));
+    }
+
+    $rawSource = isset($body['subtitleSource']) ? $body['subtitleSource'] : (isset($body['source']) ? $body['source'] : 'imported');
+    $source = ($rawSource === 'youtube-transcript') ? 'youtube-transcript' : 'imported';
+
+    $rawLang = isset($body['subtitleLanguage']) ? $body['subtitleLanguage'] : (isset($body['language']) ? $body['language'] : 'fr');
+    $language = is_string($rawLang) && trim($rawLang) !== '' ? substrSafe(trim($rawLang), 20) : 'fr';
+
+    $rawSummary = isset($body['summary']) ? $body['summary'] : '';
+    $summary = is_string($rawSummary) && trim($rawSummary) !== ''
+        ? substrSafe(trim($rawSummary), 1000)
+        : 'Saved ' . count($subtitles) . ' caption segments.';
+
+    $videos = readLibrary();
+    $idx = -1;
+    foreach ($videos as $i => $v) {
+        if ($v['id'] === $videoId) {
+            $idx = $i;
+            break;
+        }
+    }
+    if ($idx === -1) {
+        sendJson(404, array('error' => 'Video not found in your saved library.'));
+    }
+
+    $updated = $videos[$idx];
+    $updated['subtitles'] = $subtitles;
+    $updated['subtitleSource'] = $source;
+    $updated['subtitleLanguage'] = $language;
+    $updated['summary'] = $summary;
+    $videos[$idx] = $updated;
+
+    writeLibrary($videos);
+    sendJson(200, array('video' => $updated, 'videos' => $videos));
+}
+
+// GET /api/videos/meta
+if ($method === 'GET' && $route === '/videos/meta') {
+    $videoId = extractVideoId(isset($_GET['id']) ? $_GET['id'] : null);
+    if ($videoId === null) {
+        sendJson(400, array('error' => 'Invalid YouTube URL or 11-character video ID.'));
+    }
+
+    $meta = fetchYoutubeOEmbed($videoId);
+    if (isset($meta['error'])) {
+        if ($meta['error'] === 'NOT_FOUND') {
+            sendJson(404, array('error' => 'This YouTube video was not found or cannot be embedded.'));
+        }
+        sendJson(502, array('error' => 'Could not verify video metadata from YouTube.'));
+    }
+
+    sendJson(200, array(
+        'id' => $videoId,
+        'title' => $meta['title'],
+        'channel' => $meta['channel'],
+        'duration' => '—',
+        'level' => inferLevel($meta['title'], ''),
+        'thumbnail' => $meta['thumbnail'],
+        'description' => 'Loaded from YouTube (' . $meta['channel'] . ').',
+        'tags' => array('YouTube', 'Français'),
+        'hasCaptions' => true,
+    ));
+}
+
+// POST /api/videos/subtitles (no AI fallback — fetches real YouTube caption tracks or reports block)
+if ($method === 'POST' && $route === '/videos/subtitles') {
+    $body = readJsonBody();
+    $videoId = extractVideoId(isset($body['videoId']) ? $body['videoId'] : null);
+    if ($videoId === null) {
+        sendJson(400, array(
+            'errorCode' => 'INVALID_ID',
+            'error' => 'Invalid YouTube video ID. Expected an 11-character YouTube ID or valid YouTube URL.',
+        ));
+    }
+
+    $playerPayload = json_encode(array(
+        'context' => array(
+            'client' => array(
+                'clientName' => 'ANDROID',
+                'clientVersion' => '20.10.38',
+                'hl' => 'fr',
+                'gl' => 'FR',
+            ),
+        ),
+        'videoId' => $videoId,
+    ));
+
+    $resp = httpRequest(
+        'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+        'POST',
+        array(
+            'Content-Type: application/json',
+            'User-Agent: com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+        ),
+        $playerPayload,
+        6,
+        2097152,
+        false
+    );
+
+    if (!$resp['ok']) {
+        sendJson(502, array(
+            'errorCode' => 'NETWORK',
+            'error' => 'Could not reach YouTube to check captions. You can still import a .json3, .srt, or .vtt file.',
+        ));
+    }
+
+    $data = json_decode($resp['body'], true);
+    $status = isset($data['playabilityStatus']['status']) ? (string)$data['playabilityStatus']['status'] : '';
+    $reason = isset($data['playabilityStatus']['reason']) ? (string)$data['playabilityStatus']['reason'] : '';
+
+    if ($status === 'LOGIN_REQUIRED' || preg_match('/bot|sign in|connectez-vous/i', $reason)) {
+        sendJson(503, array(
+            'errorCode' => 'BOT_BLOCKED',
+            'error' => "YouTube is blocking automated caption extraction from this server IP (\"Sign in to confirm you're not a bot\"). The video itself still plays with French CC in the player, and you can import a .json3, .srt, or .vtt subtitle file.",
+        ));
+    }
+
+    if ($status === 'ERROR' || $status === 'UNPLAYABLE') {
+        sendJson(404, array(
+            'errorCode' => 'UNAVAILABLE',
+            'error' => $reason !== '' ? $reason : 'This YouTube video is unavailable or cannot be played.',
+        ));
+    }
+
+    $tracks = isset($data['captions']['playerCaptionsTracklistRenderer']['captionTracks'])
+        ? $data['captions']['playerCaptionsTracklistRenderer']['captionTracks']
+        : array();
+
+    if (!is_array($tracks) || count($tracks) === 0) {
+        sendJson(422, array(
+            'errorCode' => 'DISABLED',
+            'error' => 'Subtitles are disabled or unavailable for this YouTube video.',
+        ));
+    }
+
+    $availableLanguages = array();
+    $chosenTrack = null;
+    foreach ($tracks as $track) {
+        if (!is_array($track) || empty($track['baseUrl'])) {
+            continue;
+        }
+        $langCode = isset($track['languageCode']) ? (string)$track['languageCode'] : '';
+        if ($langCode !== '') {
+            $availableLanguages[] = $langCode;
+        }
+        if ($chosenTrack === null && ($langCode === 'fr' || preg_match('/^fr(-|_|$)/i', $langCode))) {
+            $chosenTrack = $track;
+        }
+    }
+    if ($chosenTrack === null) {
+        $chosenTrack = $tracks[0];
+    }
+
+    $trackUrl = isset($chosenTrack['baseUrl']) ? (string)$chosenTrack['baseUrl'] : '';
+    if (!isAllowedYoutubeTimedtextUrl($trackUrl)) {
+        sendJson(422, array(
+            'errorCode' => 'DISABLED',
+            'error' => 'Could not retrieve a valid YouTube caption track URL. Please import a .json3, .srt, or .vtt file.',
+        ));
+    }
+
+    if (strpos($trackUrl, 'fmt=') === false) {
+        $trackUrl .= (strpos($trackUrl, '?') === false ? '?' : '&') . 'fmt=json3';
+    }
+
+    $capResp = httpRequest($trackUrl, 'GET', array('Accept: application/json, text/xml, */*'), null, 6, MAX_TIMEDTEXT_BYTES, false);
+    if (!$capResp['ok'] || trim($capResp['body']) === '') {
+        sendJson(422, array(
+            'errorCode' => 'DISABLED',
+            'error' => 'YouTube returned an empty caption track. Please import a .json3, .srt, or .vtt file.',
+            'availableLanguages' => $availableLanguages,
+        ));
+    }
+
+    $subtitles = parseYoutubeCaptionPayload($capResp['body']);
+    if (count($subtitles) === 0) {
+        sendJson(422, array(
+            'errorCode' => 'DISABLED',
+            'error' => 'No subtitle lines could be parsed from YouTube. Please import a .json3, .srt, or .vtt file.',
+            'availableLanguages' => $availableLanguages,
+        ));
+    }
+
+    $selectedLang = isset($chosenTrack['languageCode']) && is_string($chosenTrack['languageCode']) ? $chosenTrack['languageCode'] : 'fr';
+    $summary = 'Loaded ' . count($subtitles) . ' caption segments via youtube-transcript (' . $selectedLang . '). Translate snippets on demand.';
+
+    $videos = readLibrary();
+    foreach ($videos as $i => $v) {
+        if ($v['id'] === $videoId) {
+            $videos[$i]['subtitles'] = $subtitles;
+            $videos[$i]['subtitleSource'] = 'youtube-transcript';
+            $videos[$i]['subtitleLanguage'] = $selectedLang;
+            $videos[$i]['summary'] = $summary;
+            writeLibrary($videos);
+            break;
+        }
+    }
+
+    sendJson(200, array(
+        'subtitles' => $subtitles,
+        'summary' => $summary,
+        'source' => 'youtube-transcript',
+        'language' => $selectedLang,
+        'availableLanguages' => $availableLanguages,
+    ));
+}
+
+// POST /api/videos/timedtext-url
+if ($method === 'POST' && $route === '/videos/timedtext-url') {
+    $body = readJsonBody();
+    $rawUrl = isset($body['url']) && is_string($body['url']) ? trim($body['url']) : '';
+    if ($rawUrl === '') {
+        sendJson(400, array('error' => 'A YouTube timedtext URL is required.'));
+    }
+
+    if (!isAllowedYoutubeTimedtextUrl($rawUrl)) {
+        sendJson(400, array('error' => 'Only HTTPS https://www.youtube.com/api/timedtext?... URLs are accepted.'));
+    }
+
+    $resp = httpRequest(
+        $rawUrl,
+        'GET',
+        array(
+            'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            'Accept: application/json, text/xml, */*',
+        ),
+        null,
+        6,
+        MAX_TIMEDTEXT_BYTES,
+        false
+    );
+
+    if (!empty($resp['overflow'])) {
+        sendJson(413, array('error' => 'Subtitle response exceeds 2 MB limit.'));
+    }
+    if (!$resp['ok']) {
+        sendJson(502, array(
+            'error' => 'YouTube returned HTTP ' . $resp['status'] . '. Signed timedtext URLs expire quickly—try toggling CC again or pasting the Response JSON3 directly.',
+        ));
+    }
+    if (trim($resp['body']) === '') {
+        sendJson(422, array(
+            'error' => 'YouTube returned an empty response for that timedtext URL (likely expired or tied to your browser session). In DevTools, click the timedtext request → Response tab, copy the JSON3 text, and paste it here directly.',
+        ));
+    }
+
+    sendJson(200, array('raw' => $resp['body']));
+}
+
+// POST /api/ai/translate
+if ($method === 'POST' && $route === '/ai/translate') {
+    $body = readJsonBody();
+    $lines = isset($body['lines']) ? $body['lines'] : null;
+    if (!is_array($lines) || count($lines) === 0) {
+        sendJson(400, array('error' => 'Expected a non-empty array of subtitle lines.'));
+    }
+
+    $batch = array();
+    $limit = min(count($lines), 60);
+    for ($i = 0; $i < $limit; $i++) {
+        $batch[] = trim((string)$lines[$i]);
+    }
+
+    $prompt = "Translate each French subtitle line below into concise, natural English.\n"
+        . "Preserve the exact order and count (" . count($batch) . " lines). Also write a 1-2 sentence English summary of what the video covers.\n"
+        . "Return JSON with:\n"
+        . "- translations: array of exactly " . count($batch) . " English strings\n"
+        . "- summary: short English summary";
+
+    $result = callGeminiJson(
+        array(
+            array('text' => $prompt),
+            array('text' => json_encode($batch, JSON_UNESCAPED_UNICODE)),
+        ),
+        array(
+            'type' => 'OBJECT',
+            'properties' => array(
+                'translations' => array(
+                    'type' => 'ARRAY',
+                    'items' => array('type' => 'STRING'),
+                ),
+                'summary' => array('type' => 'STRING'),
+            ),
+        )
+    );
+
+    sendJson(200, array(
+        'translations' => isset($result['translations']) && is_array($result['translations']) ? $result['translations'] : array(),
+        'summary' => isset($result['summary']) && is_string($result['summary']) ? $result['summary'] : '',
+    ));
+}
+
+// POST /api/ai/word-lookup
+if ($method === 'POST' && $route === '/ai/word-lookup') {
+    $body = readJsonBody();
+    $word = isset($body['word']) && is_string($body['word']) ? trim($body['word']) : '';
+    $contextSentence = isset($body['contextSentence']) && is_string($body['contextSentence']) ? trim($body['contextSentence']) : '';
+    if ($word === '') {
+        sendJson(400, array('error' => 'A French word is required.'));
+    }
+
+    $prompt = "Provide a concise linguistic breakdown for the French word \"{$word}\" in the context of the sentence: \"{$contextSentence}\".\n"
+        . "Return a JSON object containing:\n"
+        . "- word: string\n"
+        . "- lemma: base dictionary form (infinitive / masculine singular)\n"
+        . "- ipa: phonetic pronunciation in IPA\n"
+        . "- partOfSpeech: noun, verb, adjective, adverb, etc.\n"
+        . "- definition: clear English definition\n"
+        . "- exampleSentence: example sentence in French with English translation\n"
+        . "- nuance: explanation of idiomatic or contextual usage in this sentence";
+
+    $result = callGeminiJson(
+        array(array('text' => $prompt)),
+        array(
+            'type' => 'OBJECT',
+            'properties' => array(
+                'word' => array('type' => 'STRING'),
+                'lemma' => array('type' => 'STRING'),
+                'ipa' => array('type' => 'STRING'),
+                'partOfSpeech' => array('type' => 'STRING'),
+                'definition' => array('type' => 'STRING'),
+                'exampleSentence' => array('type' => 'STRING'),
+                'nuance' => array('type' => 'STRING'),
+            ),
+        )
+    );
+
+    sendJson(200, $result);
+}
+
+// POST /api/ai/quiz
+if ($method === 'POST' && $route === '/ai/quiz') {
+    $body = readJsonBody();
+    $videoTitle = isset($body['videoTitle']) && is_string($body['videoTitle']) ? trim($body['videoTitle']) : '';
+    $summary = isset($body['summary']) && is_string($body['summary']) ? trim($body['summary']) : '';
+    if ($videoTitle === '') {
+        sendJson(400, array('error' => 'Video title is required.'));
+    }
+
+    $prompt = "Create a 3-question French listening comprehension quiz based on the video titled \"{$videoTitle}\" with context: \"{$summary}\".\n"
+        . "Return a JSON array of 3 questions. Each question must have:\n"
+        . "- id: number\n"
+        . "- question: question in French\n"
+        . "- options: array of 4 possible answers in French\n"
+        . "- correctAnswerIndex: number (0 to 3)\n"
+        . "- explanation: English explanation of the correct answer";
+
+    $result = callGeminiJson(
+        array(array('text' => $prompt)),
+        array(
+            'type' => 'ARRAY',
+            'items' => array(
+                'type' => 'OBJECT',
+                'properties' => array(
+                    'id' => array('type' => 'INTEGER'),
+                    'question' => array('type' => 'STRING'),
+                    'options' => array(
+                        'type' => 'ARRAY',
+                        'items' => array('type' => 'STRING'),
+                    ),
+                    'correctAnswerIndex' => array('type' => 'INTEGER'),
+                    'explanation' => array('type' => 'STRING'),
+                ),
+            ),
+        )
+    );
+
+    sendJson(200, $result);
+}
+
+sendJson(404, array('error' => 'API route not found.'));

@@ -5,6 +5,7 @@ import {
   isYoutubeTimedtextUrl,
   parseTranscriptText,
 } from '../utils/transcriptParser';
+import { apiUrl } from '../utils/api';
 import {
   AlertCircle,
   FileText,
@@ -61,7 +62,7 @@ export const AddVideoModal: React.FC<AddVideoModalProps> = ({
 
     setUrlLoading(true);
     try {
-      const res = await fetch('/api/library/videos', {
+      const res = await fetch(apiUrl('/api/library/videos'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ videoId }),
@@ -111,7 +112,7 @@ export const AddVideoModal: React.FC<AddVideoModalProps> = ({
     // If user pasted a YouTube timedtext URL from DevTools, fetch it securely server-side
     if (isYoutubeTimedtextUrl(textToParse)) {
       try {
-        const fetchRes = await fetch('/api/videos/timedtext-url', {
+        const fetchRes = await fetch(apiUrl('/api/videos/timedtext-url'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: textToParse }),

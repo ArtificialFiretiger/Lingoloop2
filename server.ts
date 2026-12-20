@@ -24,8 +24,16 @@ const LIBRARY_FILE = path.resolve(DATA_DIR, 'library.json');
 const MAX_SUBTITLE_LINES = 5000;
 const MAX_LINE_LENGTH = 2000;
 
+const rawBasePath = (process.env.APP_BASE_PATH || '/lingo').trim();
+const BASE_PATH =
+  !rawBasePath || rawBasePath === '/'
+    ? ''
+    : `/${rawBasePath.replace(/^\/+|\/+$/g, '')}`;
+
 const app = express();
 app.use(express.json({ limit: '5mb' }));
+
+const apiRouter = express.Router();
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -329,12 +337,12 @@ Return JSON with:
 
 // ---------- Server-Side Library & Subtitles Persistence API ----------
 
-app.get('/api/library', async (_req, res) => {
+apiRouter.get('/library', async (_req, res) => {
   const videos = await readLibrary();
   return res.json({ videos });
 });
 
-app.post('/api/library/videos', async (req, res) => {
+apiRouter.post('/library/videos', async (req, res) => {
   const videoId = extractVideoId(req.body?.videoId ?? req.body?.url);
   if (!videoId) {
     return res.status(400).json({ error: 'Please provide a valid YouTube URL or 11-character video ID.' });
@@ -386,7 +394,7 @@ app.post('/api/library/videos', async (req, res) => {
   return res.status(201).json({ video: newVideo, videos: nextVideos });
 });
 
-app.delete('/api/library/videos/:videoId', async (req, res) => {
+apiRouter.delete('/library/videos/:videoId', async (req, res) => {
   const videoId = extractVideoId(req.params.videoId);
   if (!videoId) {
     return res.status(400).json({ error: 'Invalid YouTube video ID.' });
@@ -398,7 +406,7 @@ app.delete('/api/library/videos/:videoId', async (req, res) => {
   return res.json({ videos: nextVideos });
 });
 
-app.put('/api/library/videos/:videoId/subtitles', async (req, res) => {
+apiRouter.put('/library/videos/:videoId/subtitles', async (req, res) => {
   const videoId = extractVideoId(req.params.videoId);
   if (!videoId) {
     return res.status(400).json({ error: 'Invalid YouTube video ID.' });
@@ -409,11 +417,13 @@ app.put('/api/library/videos/:videoId/subtitles', async (req, res) => {
     return res.status(400).json({ error: 'Subtitles list cannot be empty.' });
   }
 
+  const rawSource = req.body?.subtitleSource ?? req.body?.source;
   const source: 'youtube-transcript' | 'imported' =
-    req.body?.source === 'youtube-transcript' ? 'youtube-transcript' : 'imported';
+    rawSource === 'youtube-transcript' ? 'youtube-transcript' : 'imported';
+  const rawLanguage = req.body?.subtitleLanguage ?? req.body?.language;
   const language =
-    typeof req.body?.language === 'string' && req.body.language.trim()
-      ? req.body.language.trim().slice(0, 20)
+    typeof rawLanguage === 'string' && rawLanguage.trim()
+      ? rawLanguage.trim().slice(0, 20)
       : 'fr';
   const summary =
     typeof req.body?.summary === 'string' && req.body.summary.trim()
@@ -439,7 +449,7 @@ app.put('/api/library/videos/:videoId/subtitles', async (req, res) => {
 });
 
 // Fetch real YouTube metadata via oEmbed when pasting a custom URL
-app.get('/api/videos/meta', async (req, res) => {
+apiRouter.get('/videos/meta', async (req, res) => {
   const videoId = extractVideoId(req.query.id);
   if (!videoId) {
     return res.status(400).json({ error: 'Invalid YouTube URL or 11-character video ID.' });
@@ -469,7 +479,7 @@ app.get('/api/videos/meta', async (req, res) => {
 });
 
 // Fetch subtitles strictly via youtube-transcript (NO AI fallback for subtitles!)
-app.post('/api/videos/subtitles', async (req, res) => {
+apiRouter.post('/videos/subtitles', async (req, res) => {
   const videoId = extractVideoId(req.body?.videoId);
   if (!videoId) {
     return res.status(400).json({
@@ -572,7 +582,7 @@ app.post('/api/videos/subtitles', async (req, res) => {
 });
 
 // Safely fetch a user-copied YouTube timedtext URL (json3 or XML)
-app.post('/api/videos/timedtext-url', async (req, res) => {
+apiRouter.post('/videos/timedtext-url', async (req, res) => {
   const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
   if (!rawUrl) {
     return res.status(400).json({ error: 'A YouTube timedtext URL is required.' });
@@ -642,7 +652,7 @@ app.post('/api/videos/timedtext-url', async (req, res) => {
 });
 
 // Translate a batch of real subtitle lines (on-demand snippet or batch translation)
-app.post('/api/ai/translate', async (req, res) => {
+apiRouter.post('/ai/translate', async (req, res) => {
   const lines = req.body?.lines;
   if (!Array.isArray(lines) || lines.length === 0) {
     return res.status(400).json({ error: 'Expected a non-empty array of subtitle lines.' });
@@ -660,7 +670,7 @@ app.post('/api/ai/translate', async (req, res) => {
 });
 
 // Instant word lookup and grammar analysis
-app.post('/api/ai/word-lookup', async (req, res) => {
+apiRouter.post('/ai/word-lookup', async (req, res) => {
   const word = typeof req.body?.word === 'string' ? req.body.word.trim() : '';
   const contextSentence = typeof req.body?.contextSentence === 'string' ? req.body.contextSentence.trim() : '';
   if (!word) {
@@ -706,7 +716,7 @@ Return a JSON object containing:
 });
 
 // Generate comprehension quiz based on video title/transcript summary
-app.post('/api/ai/quiz', async (req, res) => {
+apiRouter.post('/ai/quiz', async (req, res) => {
   const videoTitle = typeof req.body?.videoTitle === 'string' ? req.body.videoTitle.trim() : '';
   const summary = typeof req.body?.summary === 'string' ? req.body.summary.trim() : '';
   if (!videoTitle) {
@@ -753,6 +763,15 @@ Return a JSON array of 3 questions. Each question must have:
   }
 });
 
+apiRouter.use((_req, res) => {
+  res.status(404).json({ error: 'API route not found.' });
+});
+
+app.use('/api', apiRouter);
+if (BASE_PATH) {
+  app.use(`${BASE_PATH}/api`, apiRouter);
+}
+
 if (process.env.NODE_ENV !== 'production') {
   const vite = await createViteServer({
     server: { middlewareMode: true },
@@ -761,8 +780,17 @@ if (process.env.NODE_ENV !== 'production') {
   app.use(vite.middlewares);
 } else {
   const distPath = path.resolve(__dirname, 'dist');
+  const escapedBase = BASE_PATH.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  if (BASE_PATH) {
+    app.use(BASE_PATH, express.static(distPath));
+    app.get(new RegExp(`^${escapedBase}(?:/(?!api(?:/|$)).*)?$`), (_req, res) => {
+      res.sendFile(path.resolve(distPath, 'index.html'));
+    });
+  }
+
   app.use(express.static(distPath));
-  app.get('*', (_, res) => {
+  app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
     res.sendFile(path.resolve(distPath, 'index.html'));
   });
 }

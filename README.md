@@ -28,11 +28,20 @@ Add French YouTube videos to your personal server-side library, attach subtitles
 
 ## Server Storage
 
-User-added videos, channels, and saved subtitles persist in `data/library.json` (gitignored) through the Express API:
-- `GET /api/library` — load all saved videos and subtitles
-- `POST /api/library/videos` — add a YouTube video by URL or 11-character ID (fetches metadata via YouTube oEmbed)
-- `PUT /api/library/videos/:videoId/subtitles` — save or update uploaded/translated subtitles for a video
-- `DELETE /api/library/videos/:videoId` — remove a video and its subtitles
+User-added videos, channels, and saved subtitles persist in `data/library.json` (gitignored) through the Express API. All client requests automatically resolve against Vite's `base` path (`/lingo/`), and the server mounts the API at both `/api/*` and `/lingo/api/*` (configurable via `APP_BASE_PATH`):
+- `GET /lingo/api/library` — load all saved videos and subtitles
+- `POST /lingo/api/library/videos` — add a YouTube video by URL or 11-character ID (fetches metadata via YouTube oEmbed)
+- `PUT /lingo/api/library/videos/:videoId/subtitles` — save or update uploaded/translated subtitles for a video
+- `DELETE /lingo/api/library/videos/:videoId` — remove a video and its subtitles
+
+## Deploying to a PHP Subdirectory (`/lingo/`)
+
+The built `dist/` folder includes a zero-dependency PHP API backend (copied from `public/`) so `.github/workflows/main.yml` works directly on PHP/Apache hosting at `https://www.artificialfiretiger.com/lingo/`:
+- `public/.htaccess` & `public/api/.htaccess` route `/lingo/api/*` to `api/index.php` and add SPA fallback to `index.html`.
+- `public/data/.htaccess` blocks direct web access to `data/library.json`. Saved videos and subtitles are created at runtime in `/public_html/lingo/data/library.json` (ensure `data/` is writable by PHP, and note that `library.json` is not committed so FTP deploys won't overwrite it).
+- **Optional Gemini AI on PHP**: copy `api/config.example.php` to `api/config.php` on the server (or set `GEMINI_API_KEY` in the environment) to enable on-demand translation, word lookup, and quizzes. `api/.htaccess` blocks direct HTTP access to `config.php` and `.env`.
+- `vite.config.ts` sets `base: '/lingo/'`, so built assets and API requests automatically target `/lingo/` and `/lingo/api/...`.
+- When running with Node.js locally or on a Node host, `server.ts` serves both `/lingo/api/*` and `/api/*` (override with `APP_BASE_PATH`).
 
 ## Note on Cloud / Datacenter IPs
 

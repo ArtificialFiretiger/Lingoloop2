@@ -1,0 +1,21 @@
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteBase /lingo/
+
+  # Route all /lingo/api/* requests to the PHP API front controller
+  RewriteRule ^api(?:/(.*))?$ api/index.php [QSA,L]
+
+  # Block direct access to server-side data and .env files
+  RewriteRule ^data(?:/|$) - [F,L]
+  RewriteRule (^|/)\.env - [F,L]
+
+  # Serve existing static files and directories directly
+  RewriteCond %{REQUEST_FILENAME} -f [OR]
+  RewriteCond %{REQUEST_FILENAME} -d
+  RewriteRule ^ - [L]
+
+  # SPA fallback for client-side routes
+  RewriteRule ^ index.html [L]
+</IfModule>

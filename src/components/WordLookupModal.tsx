@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { WordLookupResult } from '../types';
+import { apiUrl } from '../utils/api';
 import { X, BookmarkPlus, BookmarkCheck, Volume2, Sparkles, Loader2 } from 'lucide-react';
 
 interface WordLookupModalProps {
@@ -28,7 +29,7 @@ export const WordLookupModal: React.FC<WordLookupModalProps> = ({
       setErrorMsg(null);
       setResult(null);
       try {
-        const res = await fetch('/api/ai/word-lookup', {
+        const res = await fetch(apiUrl('/api/ai/word-lookup'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ word, contextSentence })

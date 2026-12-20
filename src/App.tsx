@@ -15,6 +15,7 @@ import { QuizModal } from './components/QuizModal';
 import { AddVideoModal } from './components/AddVideoModal';
 import { SrtGuideModal } from './components/SrtGuideModal';
 import { extractYoutubeVideoId } from './utils/transcriptParser';
+import { apiUrl } from './utils/api';
 import {
   AlertCircle,
   Award,
@@ -183,7 +184,7 @@ export default function App() {
     setCurrentTime(0);
 
     try {
-      const res = await fetch('/api/videos/subtitles', {
+      const res = await fetch(apiUrl('/api/videos/subtitles'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ videoId: video.id }),
@@ -265,7 +266,7 @@ export default function App() {
       setLibraryLoading(true);
       setLibraryError(null);
       try {
-        const res = await fetch('/api/library');
+        const res = await fetch(apiUrl('/api/library'));
         const data = await res.json();
         if (!active) return;
         if (!res.ok) {
@@ -300,7 +301,7 @@ export default function App() {
     ) => {
       setSaveWarning(null);
       try {
-        const res = await fetch(`/api/library/videos/${encodeURIComponent(videoId)}/subtitles`, {
+        const res = await fetch(apiUrl(`/api/library/videos/${encodeURIComponent(videoId)}/subtitles`), {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -343,7 +344,7 @@ export default function App() {
 
     setInlineAdding(true);
     try {
-      const res = await fetch('/api/library/videos', {
+      const res = await fetch(apiUrl('/api/library/videos'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ videoId }),
@@ -365,7 +366,7 @@ export default function App() {
     setDeletingId(videoId);
     setLibraryError(null);
     try {
-      const res = await fetch(`/api/library/videos/${encodeURIComponent(videoId)}`, {
+      const res = await fetch(apiUrl(`/api/library/videos/${encodeURIComponent(videoId)}`), {
         method: 'DELETE',
       });
       const data = await res.json();
@@ -424,7 +425,7 @@ export default function App() {
 
     setTranslating(true);
     try {
-      const res = await fetch('/api/ai/translate', {
+      const res = await fetch(apiUrl('/api/ai/translate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lines: missing.map((m) => m.french) }),
@@ -469,7 +470,7 @@ export default function App() {
       return next;
     });
     try {
-      const res = await fetch('/api/ai/translate', {
+      const res = await fetch(apiUrl('/api/ai/translate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lines: [item.french] }),

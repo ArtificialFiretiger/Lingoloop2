@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { QuizQuestion } from '../types';
+import { apiUrl } from '../utils/api';
 import { X, CheckCircle2, XCircle, Sparkles, Loader2, Award } from 'lucide-react';
 
 interface QuizModalProps {
@@ -22,7 +23,7 @@ export const QuizModal: React.FC<QuizModalProps> = ({ videoTitle, summary, onClo
       setErrorMsg(null);
       setQuestions([]);
       try {
-        const res = await fetch('/api/ai/quiz', {
+        const res = await fetch(apiUrl('/api/ai/quiz'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ videoTitle, summary })
