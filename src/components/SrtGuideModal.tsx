@@ -99,7 +99,7 @@ export const SrtGuideModal: React.FC<SrtGuideModalProps> = ({
                 Right-click the <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-mono">timedtext?...</code> entry and choose <strong className="text-slate-900 dark:text-white">Copy → Copy link address</strong> (or click the entry → <strong className="text-slate-900 dark:text-white">Response</strong> tab and copy the raw <code className="font-mono text-xs">json3</code> text directly).
               </li>
               <li>
-                Paste it directly into the <strong className="text-slate-900 dark:text-white">Import Transcript / SRT</strong> tab — no conversion to SRT needed!
+                Paste it directly into the <strong className="text-slate-900 dark:text-white">Import SRT / JSON3</strong> tab — no conversion to SRT needed!
               </li>
             </ol>
           </div>
@@ -166,7 +166,7 @@ export const SrtGuideModal: React.FC<SrtGuideModalProps> = ({
           </div>
 
           <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            Timestamps are parsed deterministically with no AI subtitle generation. If a transcript has more than 60 lines, click <strong className="text-slate-700 dark:text-slate-200">Translate</strong> in the subtitle panel header to translate the next batch.
+            Uploaded or pasted subtitles load immediately with timestamps preserved and no upfront translation. Click <strong className="text-slate-700 dark:text-slate-200">Translate</strong> on any snippet to translate it on demand, or <strong className="text-slate-700 dark:text-slate-200">Translate All</strong> in the subtitle panel header for batches of up to 60 lines.
           </p>
         </div>
 

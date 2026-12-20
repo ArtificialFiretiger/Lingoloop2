@@ -15,6 +15,7 @@ interface SubtitleViewerProps {
   currentTime: number;
   loading: boolean;
   translating: boolean;
+  translatingIds?: Set<number>;
   source?: 'youtube-transcript' | 'imported' | null;
   language?: string | null;
   onSeek: (time: number) => void;
@@ -25,6 +26,7 @@ interface SubtitleViewerProps {
   onOpenImport: () => void;
   onOpenSrtGuide: () => void;
   onTranslateMissing: () => void;
+  onTranslateLine?: (item: SubtitleItem) => void;
   error?: string | null;
   errorCode?: SubtitleErrorCode | null;
 }
@@ -35,6 +37,7 @@ export const SubtitleViewer: React.FC<SubtitleViewerProps> = ({
   currentTime,
   loading,
   translating,
+  translatingIds,
   source,
   language,
   onSeek,
@@ -45,6 +48,7 @@ export const SubtitleViewer: React.FC<SubtitleViewerProps> = ({
   onOpenImport,
   onOpenSrtGuide,
   onTranslateMissing,
+  onTranslateLine,
   error,
   errorCode,
 }) => {
@@ -91,7 +95,9 @@ export const SubtitleViewer: React.FC<SubtitleViewerProps> = ({
           </div>
           {subtitles.length > 0 && (
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-              {source === 'imported' ? 'Imported transcript' : `youtube-transcript (${language || 'fr'})`}
+              {source === 'imported'
+                ? 'Saved on server (imported)'
+                : `Saved on server (youtube-transcript${language ? `, ${language}` : ''})`}
               <span aria-hidden="true"> · </span>
               <span className="tabular-nums">{subtitles.length} lines</span>
             </p>
@@ -107,7 +113,7 @@ export const SubtitleViewer: React.FC<SubtitleViewerProps> = ({
               className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-300 dark:hover:bg-slate-700 disabled:opacity-50 transition-colors inline-flex items-center gap-1 whitespace-nowrap"
             >
               {translating && <Loader2 className="w-3 h-3 animate-spin" />}
-              <span>{translating ? 'Translating' : 'Translate'}</span>
+              <span>{translating ? 'Translating' : 'Translate All'}</span>
             </button>
           )}
 
@@ -202,10 +208,25 @@ export const SubtitleViewer: React.FC<SubtitleViewerProps> = ({
                     : 'bg-slate-50/70 dark:bg-slate-800/40 border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800/80'
                 }`}
               >
-                <div className="flex items-center justify-between mb-1">
+                <div className="flex items-center justify-between gap-2 mb-1">
                   <span className="text-[11px] font-mono tabular-nums font-medium text-indigo-600 dark:text-indigo-400">
                     {formatTime(sub.startTime)}
                   </span>
+
+                  {!sub.english && onTranslateLine && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onTranslateLine(sub);
+                      }}
+                      disabled={Boolean(translatingIds?.has(sub.id)) || translating}
+                      className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline disabled:opacity-50 inline-flex items-center gap-1 whitespace-nowrap"
+                    >
+                      {translatingIds?.has(sub.id) && <Loader2 className="w-3 h-3 animate-spin" />}
+                      <span>{translatingIds?.has(sub.id) ? 'Translating...' : 'Translate'}</span>
+                    </button>
+                  )}
                 </div>
 
                 <p className="text-[15px] font-semibold text-slate-900 dark:text-slate-100 leading-relaxed flex flex-wrap gap-x-1.5">
@@ -227,9 +248,9 @@ export const SubtitleViewer: React.FC<SubtitleViewerProps> = ({
                   })}
                 </p>
 
-                {showEnglish && (
+                {showEnglish && sub.english && (
                   <p className="text-xs text-slate-600 dark:text-slate-400 mt-1.5 leading-relaxed">
-                    {sub.english ? sub.english : translating ? 'Translating...' : 'Click Translate to add English.'}
+                    {sub.english}
                   </p>
                 )}
               </div>

@@ -8,7 +8,11 @@ export interface Video {
   description: string;
   tags: string[];
   hasCaptions?: boolean;
-  views?: string;
+  addedAt?: string;
+  subtitles?: SubtitleItem[];
+  subtitleSource?: 'youtube-transcript' | 'imported' | null;
+  subtitleLanguage?: string | null;
+  summary?: string;
 }
 
 export interface KeyWord {

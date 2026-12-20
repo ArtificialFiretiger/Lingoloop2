@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   SubtitleErrorCode,
   SubtitleItem,
@@ -12,57 +12,20 @@ import { SubtitleViewer } from './components/SubtitleViewer';
 import { WordLookupModal } from './components/WordLookupModal';
 import { VocabularyDeck } from './components/VocabularyDeck';
 import { QuizModal } from './components/QuizModal';
-import { VideoSearchModal } from './components/VideoSearchModal';
+import { AddVideoModal } from './components/AddVideoModal';
 import { SrtGuideModal } from './components/SrtGuideModal';
-import { Award, FileText, Play, Search } from 'lucide-react';
-
-// Real, oEmbed-verified French YouTube videos with Subtitles/CC enabled on YouTube
-const DEFAULT_VIDEOS: Video[] = [
-  {
-    id: 'BC6Wa27VVz0',
-    title: 'Comment apprendre le français dans le bon ordre ?',
-    channel: 'innerFrench',
-    duration: '13:41',
-    level: 'Intermédiaire',
-    thumbnail: 'https://i.ytimg.com/vi/BC6Wa27VVz0/hqdefault.jpg',
-    description: 'Clear, natural French spoken at an accessible pace with YouTube closed captions.',
-    tags: ['Méthode', 'innerFrench', 'CC'],
-    hasCaptions: true,
-  },
-  {
-    id: 'WUKQ1RBt2_I',
-    title: '12 Expressions de TOUS LES JOURS - Le VRAI français utilisé au Quotidien.',
-    channel: 'Français avec Pierre',
-    duration: '13:01',
-    level: 'Tous niveaux',
-    thumbnail: 'https://i.ytimg.com/vi/WUKQ1RBt2_I/hqdefault.jpg',
-    description: 'Everyday spoken French expressions explained clearly with captions.',
-    tags: ['Expressions', 'Vocabulaire', 'CC'],
-    hasCaptions: true,
-  },
-  {
-    id: '1hxeVSy8wlM',
-    title: 'Pourquoi les Français ne sont jamais "excités"',
-    channel: 'innerFrench',
-    duration: '7:55',
-    level: 'Intermédiaire',
-    thumbnail: 'https://i.ytimg.com/vi/1hxeVSy8wlM/hqdefault.jpg',
-    description: 'Cultural nuance and false friends in French with full closed captions.',
-    tags: ['Culture', 'Nuances', 'CC'],
-    hasCaptions: true,
-  },
-  {
-    id: 'Yi4HfzgnlVY',
-    title: '15 Minutes of Casual French Chat | Real-Life French Listening Practice',
-    channel: 'Piece of French',
-    duration: '15:26',
-    level: 'Débutant',
-    thumbnail: 'https://i.ytimg.com/vi/Yi4HfzgnlVY/hqdefault.jpg',
-    description: 'Relaxed everyday French vlog ideal for listening practice with subtitles.',
-    tags: ['Vlog', 'Listening', 'CC'],
-    hasCaptions: true,
-  },
-];
+import { extractYoutubeVideoId } from './utils/transcriptParser';
+import {
+  AlertCircle,
+  Award,
+  FileText,
+  Film,
+  Link as LinkIcon,
+  Loader2,
+  Play,
+  Plus,
+  Trash2,
+} from 'lucide-react';
 
 const VOCAB_STORAGE_KEY = 'cinefrancais_vocab_v1';
 const THEME_STORAGE_KEY = 'cinefrancais_theme_v1';
@@ -92,16 +55,30 @@ export default function App() {
     }
   });
 
-  const [currentVideo, setCurrentVideo] = useState<Video>(DEFAULT_VIDEOS[0]);
+  // Server-persisted library of user-added videos / channels
+  const [library, setLibrary] = useState<Video[]>([]);
+  const [libraryLoading, setLibraryLoading] = useState(true);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
+  const [selectedChannel, setSelectedChannel] = useState<string>('ALL');
+  const [currentVideoId, setCurrentVideoId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  // Inline add-video form for the empty library state
+  const [inlineUrl, setInlineUrl] = useState('');
+  const [inlineAdding, setInlineAdding] = useState(false);
+  const [inlineError, setInlineError] = useState<string | null>(null);
+
+  // Subtitles state for the active video
   const [subtitles, setSubtitles] = useState<SubtitleItem[]>([]);
   const [subtitleSource, setSubtitleSource] = useState<'youtube-transcript' | 'imported' | null>(null);
   const [subtitleLang, setSubtitleLang] = useState<string | null>(null);
   const [subtitlesLoading, setSubtitlesLoading] = useState(false);
   const [translating, setTranslating] = useState(false);
+  const [translatingIds, setTranslatingIds] = useState<Set<number>>(() => new Set());
   const [subtitleError, setSubtitleError] = useState<string | null>(null);
   const [subtitleErrorCode, setSubtitleErrorCode] = useState<SubtitleErrorCode | null>(null);
+  const [saveWarning, setSaveWarning] = useState<string | null>(null);
   const [summary, setSummary] = useState('');
-  const [fetchTrigger, setFetchTrigger] = useState(0);
 
   const [currentTime, setCurrentTime] = useState(0);
   const [seekRequest, setSeekRequest] = useState<{ time: number; nonce: number } | null>(null);
@@ -110,8 +87,8 @@ export default function App() {
   const [showEnglish, setShowEnglish] = useState(true);
 
   // Modals
-  const [searchModalOpen, setSearchModalOpen] = useState(false);
-  const [searchInitialTab, setSearchInitialTab] = useState<'search' | 'paste'>('search');
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [addModalInitialTab, setAddModalInitialTab] = useState<'add' | 'paste'>('add');
   const [srtGuideOpen, setSrtGuideOpen] = useState(false);
   const [vocabModalOpen, setVocabModalOpen] = useState(false);
   const [quizModalOpen, setQuizModalOpen] = useState(false);
@@ -131,6 +108,43 @@ export default function App() {
     }
     return INITIAL_VOCAB;
   });
+
+  const subtitleAbortRef = useRef<AbortController | null>(null);
+  const subtitlesRef = useRef<SubtitleItem[]>([]);
+  const subtitleSourceRef = useRef<'youtube-transcript' | 'imported' | null>(null);
+  const subtitleLangRef = useRef<string | null>(null);
+  const summaryRef = useRef('');
+  const currentVideoIdRef = useRef<string | null>(null);
+
+  subtitlesRef.current = subtitles;
+  subtitleSourceRef.current = subtitleSource;
+  subtitleLangRef.current = subtitleLang;
+  summaryRef.current = summary;
+  currentVideoIdRef.current = currentVideoId;
+
+  const currentVideo = useMemo(
+    () => library.find((v) => v.id === currentVideoId) ?? null,
+    [library, currentVideoId]
+  );
+
+  const channels = useMemo(() => {
+    const unique = new Set<string>();
+    library.forEach((v) => {
+      if (v.channel) unique.add(v.channel);
+    });
+    return Array.from(unique).sort((a, b) => a.localeCompare(b));
+  }, [library]);
+
+  const filteredLibrary = useMemo(() => {
+    if (selectedChannel === 'ALL') return library;
+    return library.filter((v) => v.channel === selectedChannel);
+  }, [library, selectedChannel]);
+
+  useEffect(() => {
+    if (selectedChannel !== 'ALL' && !channels.includes(selectedChannel)) {
+      setSelectedChannel('ALL');
+    }
+  }, [channels, selectedChannel]);
 
   useEffect(() => {
     try {
@@ -153,59 +167,234 @@ export default function App() {
     }
   }, [vocabulary]);
 
-  // Fetch subtitles strictly via youtube-transcript whenever currentVideo changes or user retries
-  useEffect(() => {
+  const fetchSubtitlesForVideo = useCallback(async (video: Video) => {
+    subtitleAbortRef.current?.abort();
     const controller = new AbortController();
-    let isMounted = true;
+    subtitleAbortRef.current = controller;
 
-    async function fetchSubtitles() {
-      setSubtitlesLoading(true);
-      setSubtitleError(null);
-      setSubtitleErrorCode(null);
-      setSubtitles([]);
-      setSubtitleSource(null);
-      setSubtitleLang(null);
-      setSummary(currentVideo.description);
-      setCurrentTime(0);
+    setSubtitlesLoading(true);
+    setSubtitleError(null);
+    setSubtitleErrorCode(null);
+    setSaveWarning(null);
+    setSubtitles([]);
+    setSubtitleSource(null);
+    setSubtitleLang(null);
+    setSummary(video.description);
+    setCurrentTime(0);
 
-      try {
-        const res = await fetch('/api/videos/subtitles', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ videoId: currentVideo.id }),
-          signal: controller.signal,
-        });
-        const data = await res.json();
+    try {
+      const res = await fetch('/api/videos/subtitles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoId: video.id }),
+        signal: controller.signal,
+      });
+      const data = await res.json();
 
-        if (!isMounted) return;
+      if (controller.signal.aborted || currentVideoIdRef.current !== video.id) return;
 
-        if (!res.ok) {
-          setSubtitleError(data.error || 'Subtitles are unavailable via youtube-transcript.');
-          setSubtitleErrorCode((data.errorCode as SubtitleErrorCode) || 'DISABLED');
-          return;
-        }
+      if (!res.ok) {
+        setSubtitleError(data.error || 'Subtitles are unavailable via youtube-transcript.');
+        setSubtitleErrorCode((data.errorCode as SubtitleErrorCode) || 'DISABLED');
+        return;
+      }
 
-        setSubtitles(Array.isArray(data.subtitles) ? data.subtitles : []);
-        setSubtitleSource(data.source || 'youtube-transcript');
-        setSubtitleLang(data.language || 'fr');
-        setSummary(data.summary || currentVideo.description);
-      } catch (err: any) {
-        if (err?.name === 'AbortError' || !isMounted) return;
-        setSubtitleError(err?.message || 'Unable to reach subtitle extraction service.');
-        setSubtitleErrorCode('NETWORK');
-      } finally {
-        if (isMounted) {
-          setSubtitlesLoading(false);
-        }
+      const loadedSubs: SubtitleItem[] = Array.isArray(data.subtitles) ? data.subtitles : [];
+      const loadedSource: 'youtube-transcript' | 'imported' = data.source || 'youtube-transcript';
+      const loadedLang: string = data.language || 'fr';
+      const loadedSummary: string = data.summary || video.description;
+
+      setSubtitles(loadedSubs);
+      setSubtitleSource(loadedSource);
+      setSubtitleLang(loadedLang);
+      setSummary(loadedSummary);
+
+      // Mirror the auto-persisted subtitles into local library state
+      setLibrary((prev) =>
+        prev.map((v) =>
+          v.id === video.id
+            ? {
+                ...v,
+                subtitles: loadedSubs,
+                subtitleSource: loadedSource,
+                subtitleLanguage: loadedLang,
+                summary: loadedSummary,
+              }
+            : v
+        )
+      );
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
+      setSubtitleError(err?.message || 'Unable to reach subtitle extraction service.');
+      setSubtitleErrorCode('NETWORK');
+    } finally {
+      if (!controller.signal.aborted) {
+        setSubtitlesLoading(false);
       }
     }
+  }, []);
 
-    fetchSubtitles();
+  const activateVideo = useCallback(
+    (video: Video, forceRefetch = false) => {
+      subtitleAbortRef.current?.abort();
+      setCurrentVideoId(video.id);
+      currentVideoIdRef.current = video.id;
+      setSaveWarning(null);
+      setCurrentTime(0);
+
+      if (!forceRefetch && Array.isArray(video.subtitles) && video.subtitles.length > 0) {
+        setSubtitles(video.subtitles);
+        setSubtitleSource(video.subtitleSource || 'imported');
+        setSubtitleLang(video.subtitleLanguage || 'fr');
+        setSummary(video.summary || video.description);
+        setSubtitleError(null);
+        setSubtitleErrorCode(null);
+        setSubtitlesLoading(false);
+        return;
+      }
+
+      void fetchSubtitlesForVideo(video);
+    },
+    [fetchSubtitlesForVideo]
+  );
+
+  // Load saved library from the server on mount
+  useEffect(() => {
+    let active = true;
+    async function loadLibrary() {
+      setLibraryLoading(true);
+      setLibraryError(null);
+      try {
+        const res = await fetch('/api/library');
+        const data = await res.json();
+        if (!active) return;
+        if (!res.ok) {
+          throw new Error(data.error || 'Could not load your saved library.');
+        }
+        const videos: Video[] = Array.isArray(data.videos) ? data.videos : [];
+        setLibrary(videos);
+        if (videos.length > 0) {
+          activateVideo(videos[0]);
+        }
+      } catch (err: any) {
+        if (!active) return;
+        setLibraryError(err?.message || 'Unable to load saved channels from the server.');
+      } finally {
+        if (active) setLibraryLoading(false);
+      }
+    }
+    void loadLibrary();
     return () => {
-      isMounted = false;
-      controller.abort();
+      active = false;
+      subtitleAbortRef.current?.abort();
     };
-  }, [currentVideo, fetchTrigger]);
+  }, [activateVideo]);
+
+  const persistSubtitles = useCallback(
+    async (
+      videoId: string,
+      nextSubs: SubtitleItem[],
+      source: 'youtube-transcript' | 'imported',
+      language: string,
+      nextSummary: string
+    ) => {
+      setSaveWarning(null);
+      try {
+        const res = await fetch(`/api/library/videos/${encodeURIComponent(videoId)}/subtitles`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            subtitles: nextSubs,
+            subtitleSource: source,
+            subtitleLanguage: language,
+            summary: nextSummary,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to save subtitles on the server.');
+        }
+        if (Array.isArray(data.videos)) {
+          setLibrary(data.videos);
+        } else if (data.video) {
+          setLibrary((prev) => prev.map((v) => (v.id === videoId ? data.video : v)));
+        }
+      } catch (err: any) {
+        setSaveWarning(err?.message || 'Changes could not be saved to the server.');
+      }
+    },
+    []
+  );
+
+  const handleVideoAdded = (video: Video, videos: Video[]) => {
+    setLibrary(videos);
+    setLibraryError(null);
+    activateVideo(video);
+  };
+
+  const handleInlineAddSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setInlineError(null);
+    const videoId = extractYoutubeVideoId(inlineUrl);
+    if (!videoId) {
+      setInlineError('Please enter a valid YouTube URL or 11-character video ID.');
+      return;
+    }
+
+    setInlineAdding(true);
+    try {
+      const res = await fetch('/api/library/videos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoId }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.video) {
+        throw new Error(data.error || 'Could not add this YouTube video.');
+      }
+      setInlineUrl('');
+      handleVideoAdded(data.video, Array.isArray(data.videos) ? data.videos : [data.video]);
+    } catch (err: any) {
+      setInlineError(err?.message || 'Could not save video to the server.');
+    } finally {
+      setInlineAdding(false);
+    }
+  };
+
+  const handleDeleteVideo = async (videoId: string) => {
+    setDeletingId(videoId);
+    setLibraryError(null);
+    try {
+      const res = await fetch(`/api/library/videos/${encodeURIComponent(videoId)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not remove video from the server.');
+      }
+      const nextVideos: Video[] = Array.isArray(data.videos) ? data.videos : [];
+      setLibrary(nextVideos);
+      if (currentVideoIdRef.current === videoId) {
+        subtitleAbortRef.current?.abort();
+        if (nextVideos.length > 0) {
+          activateVideo(nextVideos[0]);
+        } else {
+          setCurrentVideoId(null);
+          setSubtitles([]);
+          setSubtitleSource(null);
+          setSubtitleLang(null);
+          setSubtitleError(null);
+          setSubtitleErrorCode(null);
+          setSummary('');
+          setCurrentTime(0);
+        }
+      }
+    } catch (err: any) {
+      setLibraryError(err?.message || 'Could not delete video from the server.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const handleTimeUpdate = useCallback(
     (time: number) => {
@@ -228,7 +417,9 @@ export default function App() {
   }, []);
 
   const handleTranslateMissing = async () => {
-    const missing = subtitles.filter((s) => !s.english || !s.english.trim()).slice(0, 60);
+    const activeId = currentVideoIdRef.current;
+    if (!activeId) return;
+    const missing = subtitlesRef.current.filter((s) => !s.english || !s.english.trim()).slice(0, 60);
     if (missing.length === 0) return;
 
     setTranslating(true);
@@ -245,12 +436,70 @@ export default function App() {
       missing.forEach((m, i) => {
         if (translations[i]) translationMap.set(m.id, translations[i]);
       });
-      setSubtitles((prev) =>
-        prev.map((s) => (translationMap.has(s.id) ? { ...s, english: translationMap.get(s.id)! } : s))
+
+      const updatedSubs = subtitlesRef.current.map((s) =>
+        translationMap.has(s.id) ? { ...s, english: translationMap.get(s.id)! } : s
       );
-      if (data.summary) setSummary(data.summary);
+      const updatedSummary = data.summary || summaryRef.current;
+
+      if (currentVideoIdRef.current === activeId) {
+        setSubtitles(updatedSubs);
+        if (data.summary) setSummary(updatedSummary);
+      }
+
+      await persistSubtitles(
+        activeId,
+        updatedSubs,
+        subtitleSourceRef.current || 'imported',
+        subtitleLangRef.current || 'fr',
+        updatedSummary
+      );
     } finally {
       setTranslating(false);
+    }
+  };
+
+  const handleTranslateLine = async (item: SubtitleItem) => {
+    const activeId = currentVideoIdRef.current;
+    if (!activeId || !item.french.trim()) return;
+
+    setTranslatingIds((prev) => {
+      const next = new Set(prev);
+      next.add(item.id);
+      return next;
+    });
+    try {
+      const res = await fetch('/api/ai/translate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lines: [item.french] }),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const translated = Array.isArray(data.translations) ? data.translations[0] : '';
+      if (!translated) return;
+
+      const updatedSubs = subtitlesRef.current.map((s) =>
+        s.id === item.id ? { ...s, english: translated } : s
+      );
+
+      if (currentVideoIdRef.current === activeId) {
+        setSubtitles(updatedSubs);
+      }
+
+      await persistSubtitles(
+        activeId,
+        updatedSubs,
+        subtitleSourceRef.current || 'imported',
+        subtitleLangRef.current || 'fr',
+        summaryRef.current
+      );
+    } finally {
+      setTranslatingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
     }
   };
 
@@ -274,6 +523,8 @@ export default function App() {
   };
 
   const handleCustomTranscript = (customSubs: SubtitleItem[], customSummary: string) => {
+    if (!currentVideoIdRef.current) return;
+    const activeId = currentVideoIdRef.current;
     setSubtitles(customSubs);
     setSubtitleSource('imported');
     setSubtitleLang('fr');
@@ -281,17 +532,18 @@ export default function App() {
     setSubtitleError(null);
     setSubtitleErrorCode(null);
     setCurrentTime(0);
+    void persistSubtitles(activeId, customSubs, 'imported', 'fr', customSummary);
   };
 
-  const openSearchModal = (tab: 'search' | 'paste' = 'search') => {
-    setSearchInitialTab(tab);
-    setSearchModalOpen(true);
+  const openAddModal = (tab: 'add' | 'paste' = 'add') => {
+    setAddModalInitialTab(tab);
+    setAddModalOpen(true);
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors">
+    <div id="top" className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors">
       <Navbar
-        onOpenSearch={() => openSearchModal('search')}
+        onOpenAddVideo={() => openAddModal('add')}
         onOpenVocabulary={() => setVocabModalOpen(true)}
         savedCount={vocabulary.length}
         isDark={isDark}
@@ -299,170 +551,314 @@ export default function App() {
       />
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-8 space-y-10">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-          {/* Left: YouTube Player & Metadata */}
-          <div className="lg:col-span-7 space-y-5">
-            <VideoPlayer
-              videoId={currentVideo.id}
-              seekRequest={seekRequest}
-              onTimeUpdate={handleTimeUpdate}
-              playbackRate={playbackRate}
-              onSpeedChange={setPlaybackRate}
-              isLooping={isLooping}
-              onToggleLoop={() => setIsLooping(!isLooping)}
-            />
+        {libraryError && (
+          <div className="px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>{libraryError}</span>
+          </div>
+        )}
 
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-sm space-y-3">
-              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <span className="font-semibold text-indigo-600 dark:text-indigo-400">
-                  {currentVideo.level}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>{currentVideo.channel}</span>
-                {currentVideo.duration !== '—' && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">{currentVideo.duration}</span>
-                  </>
-                )}
-              </div>
+        {saveWarning && (
+          <div className="px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>{saveWarning}</span>
+          </div>
+        )}
 
-              <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white leading-snug">
-                {currentVideo.title}
+        {libraryLoading ? (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-14 flex flex-col items-center justify-center gap-3 text-slate-500 dark:text-slate-400">
+            <Loader2 className="w-7 h-7 animate-spin text-indigo-500" />
+            <p className="text-sm font-medium">Loading your saved channels...</p>
+          </div>
+        ) : !currentVideo ? (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 sm:p-12 shadow-sm max-w-2xl mx-auto text-center space-y-6">
+            <div className="w-12 h-12 rounded-2xl bg-indigo-100 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mx-auto">
+              <Film className="w-6 h-6" />
+            </div>
+
+            <div className="space-y-2">
+              <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+                Add your first YouTube video
               </h1>
-
-              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                {summary || currentVideo.description}
+              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed max-w-lg mx-auto">
+                Channels and videos you add—along with any uploaded or fetched subtitles—are stored on the server in your Curated Channels library.
               </p>
+            </div>
 
-              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => openSearchModal('paste')}
-                    className="px-3.5 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-xl transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
-                  >
-                    <FileText className="w-3.5 h-3.5" />
-                    <span>Import SRT / JSON3</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSrtGuideOpen(true)}
-                    className="text-xs font-medium text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors whitespace-nowrap"
-                  >
-                    How to add SRT / JSON3?
-                  </button>
+            <form onSubmit={handleInlineAddSubmit} className="space-y-3 text-left max-w-lg mx-auto">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <div className="relative flex-1">
+                  <LinkIcon className="absolute left-3.5 top-3 w-4 h-4 text-slate-400" />
+                  <input
+                    type="text"
+                    value={inlineUrl}
+                    onChange={(e) => setInlineUrl(e.target.value)}
+                    placeholder="https://www.youtube.com/watch?v=..."
+                    className="w-full pl-10 pr-4 py-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
                 </div>
-
                 <button
-                  type="button"
-                  onClick={() => setQuizModalOpen(true)}
-                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold rounded-xl transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                  type="submit"
+                  disabled={inlineAdding || !inlineUrl.trim()}
+                  className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold text-xs rounded-xl transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
                 >
-                  <Award className="w-4 h-4" />
-                  <span>Comprehension Quiz</span>
+                  {inlineAdding ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Plus className="w-4 h-4" />
+                  )}
+                  <span>{inlineAdding ? 'Adding...' : 'Add Video'}</span>
                 </button>
               </div>
+              {inlineError && (
+                <p className="text-xs text-amber-700 dark:text-amber-300">{inlineError}</p>
+              )}
+            </form>
+
+            <button
+              type="button"
+              onClick={() => setSrtGuideOpen(true)}
+              className="text-xs font-medium text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors"
+            >
+              How to add SRT / JSON3?
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+            {/* Left: YouTube Player & Metadata */}
+            <div className="lg:col-span-7 space-y-5">
+              <VideoPlayer
+                videoId={currentVideo.id}
+                seekRequest={seekRequest}
+                onTimeUpdate={handleTimeUpdate}
+                playbackRate={playbackRate}
+                onSpeedChange={setPlaybackRate}
+                isLooping={isLooping}
+                onToggleLoop={() => setIsLooping(!isLooping)}
+              />
+
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-sm space-y-3">
+                <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  <span className="font-semibold text-indigo-600 dark:text-indigo-400">
+                    {currentVideo.level}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{currentVideo.channel}</span>
+                  {currentVideo.duration !== '—' && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">{currentVideo.duration}</span>
+                    </>
+                  )}
+                </div>
+
+                <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white leading-snug">
+                  {currentVideo.title}
+                </h1>
+
+                <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {summary || currentVideo.description}
+                </p>
+
+                <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => openAddModal('paste')}
+                      className="px-3.5 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-xl transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Import SRT / JSON3</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSrtGuideOpen(true)}
+                      className="text-xs font-medium text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors whitespace-nowrap"
+                    >
+                      How to add SRT / JSON3?
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setQuizModalOpen(true)}
+                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold rounded-xl transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Award className="w-4 h-4" />
+                    <span>Comprehension Quiz</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Right: Bilingual Subtitle Runner */}
+            <div className="lg:col-span-5 h-[560px] lg:h-[620px] flex flex-col">
+              <SubtitleViewer
+                videoId={currentVideo.id}
+                subtitles={subtitles}
+                currentTime={currentTime}
+                loading={subtitlesLoading}
+                translating={translating}
+                translatingIds={translatingIds}
+                source={subtitleSource}
+                language={subtitleLang}
+                onSeek={handleSeek}
+                onWordClick={(word, sentence) => setActiveWordLookup({ word, sentence })}
+                showEnglish={showEnglish}
+                onToggleEnglish={() => setShowEnglish(!showEnglish)}
+                onRetry={() => activateVideo(currentVideo, true)}
+                onOpenImport={() => openAddModal('paste')}
+                onOpenSrtGuide={() => setSrtGuideOpen(true)}
+                onTranslateMissing={handleTranslateMissing}
+                onTranslateLine={handleTranslateLine}
+                error={subtitleError}
+                errorCode={subtitleErrorCode}
+              />
             </div>
           </div>
+        )}
 
-          {/* Right: Bilingual Subtitle Runner */}
-          <div className="lg:col-span-5 h-[560px] lg:h-[620px] flex flex-col">
-            <SubtitleViewer
-              videoId={currentVideo.id}
-              subtitles={subtitles}
-              currentTime={currentTime}
-              loading={subtitlesLoading}
-              translating={translating}
-              source={subtitleSource}
-              language={subtitleLang}
-              onSeek={handleSeek}
-              onWordClick={(word, sentence) => setActiveWordLookup({ word, sentence })}
-              showEnglish={showEnglish}
-              onToggleEnglish={() => setShowEnglish(!showEnglish)}
-              onRetry={() => setFetchTrigger((n) => n + 1)}
-              onOpenImport={() => openSearchModal('paste')}
-              onOpenSrtGuide={() => setSrtGuideOpen(true)}
-              onTranslateMissing={handleTranslateMissing}
-              error={subtitleError}
-              errorCode={subtitleErrorCode}
-            />
-          </div>
-        </div>
-
-        {/* Curated Feed Section */}
+        {/* Curated Channels (User-Added Server Library) */}
         <section id="featured" className="pt-8 border-t border-slate-200 dark:border-slate-800 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="text-xl font-bold text-slate-900 dark:text-white">
-                Verified French YouTube Channels (CC)
+                Curated Channels
               </h2>
               <p className="text-sm text-slate-500 dark:text-slate-400">
-                Real, embeddable YouTube videos with closed captions enabled.
+                Channels and videos you have added, stored on the server with any uploaded subtitles.
               </p>
             </div>
             <button
               type="button"
-              onClick={() => openSearchModal('search')}
+              onClick={() => openAddModal('add')}
               className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-1.5 whitespace-nowrap"
             >
-              <Search className="w-4 h-4" />
-              <span>Search YouTube or Paste URL</span>
+              <Plus className="w-4 h-4" />
+              <span>Add YouTube Video</span>
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-            {DEFAULT_VIDEOS.map((video) => {
-              const isSelected = currentVideo.id === video.id;
-              return (
+          {channels.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-fit">
+              <button
+                type="button"
+                onClick={() => setSelectedChannel('ALL')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                  selectedChannel === 'ALL'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                All Channels ({library.length})
+              </button>
+              {channels.map((channel) => (
                 <button
                   type="button"
-                  key={video.id}
-                  onClick={() => setCurrentVideo(video)}
-                  className={`text-left group cursor-pointer rounded-2xl bg-white dark:bg-slate-900 border overflow-hidden transition-all ${
-                    isSelected
-                      ? 'border-indigo-500 ring-2 ring-indigo-500/20'
-                      : 'border-slate-200 dark:border-slate-800 hover:border-indigo-400/60'
+                  key={channel}
+                  onClick={() => setSelectedChannel(channel)}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                    selectedChannel === channel
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
-                  <div className="relative aspect-video overflow-hidden bg-slate-900">
-                    <img
-                      src={video.thumbnail}
-                      alt={video.title}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    />
-                    <div className="absolute inset-0 bg-gradient-to-t from-slate-950/75 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex items-end p-3">
-                      <span className="px-2.5 py-1 bg-indigo-600 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5">
-                        <Play className="w-3 h-3" /> Watch
-                      </span>
-                    </div>
-                  </div>
-                  <div className="p-4 space-y-1.5">
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                      <span>{video.channel}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span className="font-mono tabular-nums">{video.duration}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span className="text-indigo-600 dark:text-indigo-400 font-medium">CC</span>
-                    </p>
-                    <h3 className="font-semibold text-sm text-slate-900 dark:text-white line-clamp-2 leading-snug">
-                      {video.title}
-                    </h3>
-                  </div>
+                  {channel}
                 </button>
-              );
-            })}
-          </div>
+              ))}
+            </div>
+          )}
+
+          {library.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-800 p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+              No channels added yet. Paste a YouTube URL above to build your library.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+              {filteredLibrary.map((video) => {
+                const isSelected = currentVideo?.id === video.id;
+                const savedLineCount = Array.isArray(video.subtitles) ? video.subtitles.length : 0;
+
+                return (
+                  <div
+                    key={video.id}
+                    className={`group relative rounded-2xl bg-white dark:bg-slate-900 border overflow-hidden transition-all ${
+                      isSelected
+                        ? 'border-indigo-500 ring-2 ring-indigo-500/20'
+                        : 'border-slate-200 dark:border-slate-800 hover:border-indigo-400/60'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => activateVideo(video)}
+                      className="w-full text-left cursor-pointer block"
+                    >
+                      <div className="relative aspect-video overflow-hidden bg-slate-900">
+                        <img
+                          src={video.thumbnail}
+                          alt={video.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        />
+                        <div className="absolute inset-0 bg-gradient-to-t from-slate-950/75 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex items-end p-3">
+                          <span className="px-2.5 py-1 bg-indigo-600 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5">
+                            <Play className="w-3 h-3" /> Watch
+                          </span>
+                        </div>
+                      </div>
+                      <div className="p-4 pr-10 space-y-1.5">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          <span>{video.channel}</span>
+                          <span aria-hidden="true"> · </span>
+                          <span
+                            className={
+                              savedLineCount > 0
+                                ? 'text-indigo-600 dark:text-indigo-400 font-medium tabular-nums'
+                                : 'text-slate-400 dark:text-slate-500'
+                            }
+                          >
+                            {savedLineCount > 0 ? `${savedLineCount} lines` : 'No subtitles'}
+                          </span>
+                        </p>
+                        <h3 className="font-semibold text-sm text-slate-900 dark:text-white line-clamp-2 leading-snug">
+                          {video.title}
+                        </h3>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDeleteVideo(video.id);
+                      }}
+                      disabled={deletingId === video.id}
+                      aria-label={`Remove ${video.title}`}
+                      title="Remove from library"
+                      className="absolute bottom-3 right-2.5 p-1.5 rounded-lg text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50 transition-colors"
+                    >
+                      {deletingId === video.id ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       </main>
 
       {/* Modals */}
-      {searchModalOpen && (
-        <VideoSearchModal
-          initialTab={searchInitialTab}
-          onClose={() => setSearchModalOpen(false)}
-          onSelectVideo={setCurrentVideo}
+      {addModalOpen && (
+        <AddVideoModal
+          initialTab={addModalInitialTab}
+          activeVideoId={currentVideo?.id ?? null}
+          activeVideoTitle={currentVideo?.title ?? null}
+          onClose={() => setAddModalOpen(false)}
+          onVideoAdded={handleVideoAdded}
           onCustomTranscript={handleCustomTranscript}
           onOpenSrtGuide={() => setSrtGuideOpen(true)}
         />
@@ -471,7 +867,7 @@ export default function App() {
       {srtGuideOpen && (
         <SrtGuideModal
           onClose={() => setSrtGuideOpen(false)}
-          onOpenImporter={() => openSearchModal('paste')}
+          onOpenImporter={() => openAddModal('paste')}
         />
       )}
 
@@ -484,7 +880,7 @@ export default function App() {
         />
       )}
 
-      {quizModalOpen && (
+      {quizModalOpen && currentVideo && (
         <QuizModal
           videoTitle={currentVideo.title}
           summary={summary}

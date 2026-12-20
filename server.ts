@@ -1,6 +1,7 @@
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
+import fs from 'fs/promises';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -18,8 +19,13 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const DATA_DIR = path.resolve(__dirname, 'data');
+const LIBRARY_FILE = path.resolve(DATA_DIR, 'library.json');
+const MAX_SUBTITLE_LINES = 5000;
+const MAX_LINE_LENGTH = 2000;
+
 const app = express();
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '5mb' }));
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -30,7 +36,17 @@ const ai = new GoogleGenAI({
   },
 });
 
-interface VideoItem {
+interface SubtitleItem {
+  id: number;
+  startTime: number;
+  endTime: number;
+  french: string;
+  english: string;
+  keyWords?: Array<{ word: string; definition: string; pos: string }>;
+  grammarNote?: string;
+}
+
+interface SavedVideo {
   id: string;
   title: string;
   channel: string;
@@ -40,56 +56,44 @@ interface VideoItem {
   description: string;
   tags: string[];
   hasCaptions: boolean;
-  views?: string;
+  addedAt: string;
+  subtitles: SubtitleItem[];
+  subtitleSource?: 'youtube-transcript' | 'imported' | null;
+  subtitleLanguage?: string | null;
+  summary?: string;
 }
 
-// Real, oEmbed-verified French YouTube videos with Subtitles/CC enabled on YouTube
-const DEFAULT_VIDEOS: VideoItem[] = [
-  {
-    id: 'BC6Wa27VVz0',
-    title: 'Comment apprendre le français dans le bon ordre ?',
-    channel: 'innerFrench',
-    duration: '13:41',
-    level: 'Intermédiaire',
-    thumbnail: 'https://i.ytimg.com/vi/BC6Wa27VVz0/hqdefault.jpg',
-    description: 'Clear, natural French spoken at an accessible pace with YouTube closed captions.',
-    tags: ['Méthode', 'innerFrench', 'CC'],
-    hasCaptions: true,
-  },
-  {
-    id: 'WUKQ1RBt2_I',
-    title: '12 Expressions de TOUS LES JOURS - Le VRAI français utilisé au Quotidien.',
-    channel: 'Français avec Pierre',
-    duration: '13:01',
-    level: 'Tous niveaux',
-    thumbnail: 'https://i.ytimg.com/vi/WUKQ1RBt2_I/hqdefault.jpg',
-    description: 'Everyday spoken French expressions explained clearly with captions.',
-    tags: ['Expressions', 'Vocabulaire', 'CC'],
-    hasCaptions: true,
-  },
-  {
-    id: '1hxeVSy8wlM',
-    title: 'Pourquoi les Français ne sont jamais "excités"',
-    channel: 'innerFrench',
-    duration: '7:55',
-    level: 'Intermédiaire',
-    thumbnail: 'https://i.ytimg.com/vi/1hxeVSy8wlM/hqdefault.jpg',
-    description: 'Cultural nuance and false friends in French with full closed captions.',
-    tags: ['Culture', 'Nuances', 'CC'],
-    hasCaptions: true,
-  },
-  {
-    id: 'Yi4HfzgnlVY',
-    title: '15 Minutes of Casual French Chat | Real-Life French Listening Practice',
-    channel: 'Piece of French',
-    duration: '15:26',
-    level: 'Débutant',
-    thumbnail: 'https://i.ytimg.com/vi/Yi4HfzgnlVY/hqdefault.jpg',
-    description: 'Relaxed everyday French vlog ideal for listening practice with subtitles.',
-    tags: ['Vlog', 'Listening', 'CC'],
-    hasCaptions: true,
-  },
-];
+// Serialized atomic JSON file persistence for server-side library & subtitles
+let writeQueue: Promise<void> = Promise.resolve();
+
+async function ensureDataDir(): Promise<void> {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+}
+
+async function readLibrary(): Promise<SavedVideo[]> {
+  try {
+    await ensureDataDir();
+    const raw = await fs.readFile(LIBRARY_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is SavedVideo => Boolean(item && typeof item.id === 'string'));
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return [];
+    console.warn('Could not read library file:', err?.message || err);
+    return [];
+  }
+}
+
+async function writeLibrary(videos: SavedVideo[]): Promise<void> {
+  const op = async () => {
+    await ensureDataDir();
+    const tmpFile = `${LIBRARY_FILE}.tmp`;
+    await fs.writeFile(tmpFile, JSON.stringify(videos, null, 2), 'utf-8');
+    await fs.rename(tmpFile, LIBRARY_FILE);
+  };
+  writeQueue = writeQueue.then(op, op);
+  await writeQueue;
+}
 
 function extractVideoId(input: unknown): string | null {
   if (typeof input !== 'string') return null;
@@ -123,12 +127,61 @@ function decodeHtmlEntities(text: string): string {
     .trim();
 }
 
-function inferLevel(title: string, desc: string): VideoItem['level'] {
+function inferLevel(title: string, desc: string): SavedVideo['level'] {
   const combined = `${title} ${desc}`.toLowerCase();
   if (/\b(a1|a2|beginner|débutant|facile|easy|slow)\b/.test(combined)) return 'Débutant';
   if (/\b(c1|c2|avancé|advanced|documentaire|philosophie|débat)\b/.test(combined)) return 'Avancé';
   if (/\b(b1|b2|intermediate|intermédiaire|innerfrench|actualit)\b/.test(combined)) return 'Intermédiaire';
   return 'Tous niveaux';
+}
+
+function sanitizeSubtitles(raw: unknown): SubtitleItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: SubtitleItem[] = [];
+  for (let i = 0; i < Math.min(raw.length, MAX_SUBTITLE_LINES); i++) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const french = typeof obj.french === 'string' ? obj.french.trim().slice(0, MAX_LINE_LENGTH) : '';
+    if (!french) continue;
+    const english = typeof obj.english === 'string' ? obj.english.trim().slice(0, MAX_LINE_LENGTH) : '';
+    const startRaw = Number(obj.startTime);
+    const endRaw = Number(obj.endTime);
+    const startTime = Number.isFinite(startRaw) && startRaw >= 0 ? startRaw : items.length * 4;
+    const endTime = Number.isFinite(endRaw) && endRaw > startTime ? endRaw : startTime + 3;
+    const idRaw = Number(obj.id);
+    items.push({
+      id: Number.isInteger(idRaw) && idRaw > 0 ? idRaw : items.length + 1,
+      startTime,
+      endTime,
+      french,
+      english,
+    });
+  }
+  return items;
+}
+
+async function fetchYoutubeOEmbed(videoId: string): Promise<{
+  title: string;
+  channel: string;
+  thumbnail: string;
+}> {
+  const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(
+    `https://www.youtube.com/watch?v=${videoId}`
+  )}&format=json`;
+  const resp = await fetch(oembedUrl, { signal: AbortSignal.timeout(5000) });
+  if (!resp.ok) {
+    throw new Error('NOT_FOUND');
+  }
+  const meta = await resp.json();
+  return {
+    title: typeof meta.title === 'string' && meta.title.trim() ? meta.title.trim() : `YouTube Video (${videoId})`,
+    channel: typeof meta.author_name === 'string' && meta.author_name.trim() ? meta.author_name.trim() : 'YouTube Creator',
+    thumbnail:
+      typeof meta.thumbnail_url === 'string' && meta.thumbnail_url.startsWith('https://')
+        ? meta.thumbnail_url
+        : `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+  };
 }
 
 /**
@@ -168,7 +221,7 @@ async function diagnoseYoutubeFailure(videoId: string): Promise<{
       return {
         code: 'BOT_BLOCKED',
         message:
-          'YouTube is blocking automated caption extraction from this cloud server IP ("Sign in to confirm you\'re not a bot"). The video itself still plays with French CC in the player, and you can paste its transcript or upload an .SRT/.VTT file.',
+          'YouTube is blocking automated caption extraction from this cloud server IP ("Sign in to confirm you\'re not a bot"). The video itself still plays with French CC in the player, and you can import a .json3, .srt, or .vtt subtitle file.',
       };
     }
 
@@ -196,13 +249,9 @@ async function diagnoseYoutubeFailure(videoId: string): Promise<{
   };
 }
 
-/**
- * Normalize youtube-transcript timestamps to seconds.
- * srv3 XML returns integer milliseconds; classic XML returns float seconds.
- */
 function normalizeTranscriptToSeconds(
   rawTranscript: Array<{ text: string; offset: number; duration: number; lang?: string }>
-) {
+): SubtitleItem[] {
   let isMilliseconds = false;
 
   if (rawTranscript.some((item) => !Number.isInteger(item.offset) || !Number.isInteger(item.duration))) {
@@ -222,19 +271,19 @@ function normalizeTranscriptToSeconds(
 
   const divisor = isMilliseconds ? 1000 : 1;
 
-  return rawTranscript.map((item, index) => {
-    const startTime = Math.max(0, Number(item.offset) / divisor);
-    const duration = Math.max(0.5, Number(item.duration || (isMilliseconds ? 3000 : 3)) / divisor);
-    return {
-      id: index + 1,
-      startTime,
-      endTime: startTime + duration,
-      french: decodeHtmlEntities(item.text || ''),
-      english: '',
-      keyWords: [],
-      grammarNote: '',
-    };
-  }).filter((item) => item.french.length > 0);
+  return rawTranscript
+    .map((item, index) => {
+      const startTime = Math.max(0, Number(item.offset) / divisor);
+      const duration = Math.max(0.5, Number(item.duration || (isMilliseconds ? 3000 : 3)) / divisor);
+      return {
+        id: index + 1,
+        startTime,
+        endTime: startTime + duration,
+        french: decodeHtmlEntities(item.text || ''),
+        english: '',
+      };
+    })
+    .filter((item) => item.french.length > 0);
 }
 
 async function translateLinesWithGemini(
@@ -278,96 +327,115 @@ Return JSON with:
   };
 }
 
-// Fetch real French YouTube videos with Subtitles/CC via YouTube InnerTube search
-app.get('/api/videos/search', async (req, res) => {
-  const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-  if (!query) {
-    return res.json(DEFAULT_VIDEOS);
+// ---------- Server-Side Library & Subtitles Persistence API ----------
+
+app.get('/api/library', async (_req, res) => {
+  const videos = await readLibrary();
+  return res.json({ videos });
+});
+
+app.post('/api/library/videos', async (req, res) => {
+  const videoId = extractVideoId(req.body?.videoId ?? req.body?.url);
+  if (!videoId) {
+    return res.status(400).json({ error: 'Please provide a valid YouTube URL or 11-character video ID.' });
   }
 
-  // Bias search towards French content if user didn't mention French
-  const searchQuery = /fran[cç]ais|french|paris|lyon|qu[eé]bec|france|hugo|pierre|arte/i.test(query)
-    ? query
-    : `${query} français`;
+  const videos = await readLibrary();
+  const existing = videos.find((v) => v.id === videoId);
+  if (existing) {
+    return res.json({ video: existing, videos });
+  }
+
+  let title = `YouTube Video (${videoId})`;
+  let channel = 'YouTube Creator';
+  let thumbnail = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
   try {
-    const resp = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-      },
-      body: JSON.stringify({
-        context: {
-          client: {
-            clientName: 'WEB',
-            clientVersion: '2.20261201.01.00',
-            hl: 'fr',
-            gl: 'FR',
-          },
-        },
-        query: searchQuery,
-        params: 'EgIoAQ%3D%3D', // Filter: Subtitles / Closed Captions only
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
-
-    if (!resp.ok) {
-      return res.status(502).json({ error: `YouTube search returned HTTP ${resp.status}.` });
-    }
-
-    const data = await resp.json();
-    const sections =
-      data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
-
-    const videos: VideoItem[] = [];
-    const seen = new Set<string>();
-
-    for (const section of sections) {
-      const contents = section?.itemSectionRenderer?.contents || [];
-      for (const entry of contents) {
-        const v = entry?.videoRenderer;
-        if (!v || !v.videoId || !v.lengthText?.simpleText) continue;
-        if (seen.has(v.videoId)) continue;
-        seen.add(v.videoId);
-
-        const title = (v.title?.runs || []).map((r: any) => r.text).join('').trim();
-        const channel = (v.ownerText?.runs || []).map((r: any) => r.text).join('').trim();
-        const description = (v.detailedMetadataSnippets?.[0]?.snippetText?.runs || [])
-          .map((r: any) => r.text)
-          .join('')
-          .trim();
-        const badges = (v.badges || []).map((b: any) => b.metadataBadgeRenderer?.label).filter(Boolean);
-        const hasCaptions = badges.some((b: string) => /sous-titres|cc|subtitles/i.test(b));
-
-        videos.push({
-          id: v.videoId,
-          title: title || 'Vidéo française',
-          channel: channel || 'YouTube',
-          duration: v.lengthText.simpleText,
-          level: inferLevel(title, description),
-          thumbnail: `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
-          description: description || 'French YouTube video with closed captions.',
-          tags: hasCaptions ? ['Français', 'CC'] : ['Français'],
-          hasCaptions,
-          views: v.shortViewCountText?.simpleText,
-        });
-
-        if (videos.length >= 12) break;
-      }
-      if (videos.length >= 12) break;
-    }
-
-    // Prioritize videos explicitly badged with captions
-    videos.sort((a, b) => Number(b.hasCaptions) - Number(a.hasCaptions));
-    return res.json(videos);
+    const meta = await fetchYoutubeOEmbed(videoId);
+    title = meta.title;
+    channel = meta.channel;
+    thumbnail = meta.thumbnail;
   } catch (err: any) {
-    console.warn('YouTube search request failed:', err?.message || err);
-    return res.status(502).json({
-      error: 'Unable to reach YouTube search right now. Please try again or paste a YouTube URL directly.',
-    });
+    if (err?.message === 'NOT_FOUND') {
+      return res.status(404).json({
+        error: 'This YouTube video was not found or cannot be embedded.',
+      });
+    }
+    return res.status(502).json({ error: 'Could not verify video metadata from YouTube.' });
   }
+
+  const newVideo: SavedVideo = {
+    id: videoId,
+    title,
+    channel,
+    duration: '—',
+    level: inferLevel(title, ''),
+    thumbnail,
+    description: `Saved from ${channel}.`,
+    tags: ['YouTube', 'Français'],
+    hasCaptions: true,
+    addedAt: new Date().toISOString(),
+    subtitles: [],
+    subtitleSource: null,
+    subtitleLanguage: null,
+    summary: `Saved from ${channel}.`,
+  };
+
+  const nextVideos = [newVideo, ...videos];
+  await writeLibrary(nextVideos);
+  return res.status(201).json({ video: newVideo, videos: nextVideos });
+});
+
+app.delete('/api/library/videos/:videoId', async (req, res) => {
+  const videoId = extractVideoId(req.params.videoId);
+  if (!videoId) {
+    return res.status(400).json({ error: 'Invalid YouTube video ID.' });
+  }
+
+  const videos = await readLibrary();
+  const nextVideos = videos.filter((v) => v.id !== videoId);
+  await writeLibrary(nextVideos);
+  return res.json({ videos: nextVideos });
+});
+
+app.put('/api/library/videos/:videoId/subtitles', async (req, res) => {
+  const videoId = extractVideoId(req.params.videoId);
+  if (!videoId) {
+    return res.status(400).json({ error: 'Invalid YouTube video ID.' });
+  }
+
+  const subtitles = sanitizeSubtitles(req.body?.subtitles);
+  if (subtitles.length === 0) {
+    return res.status(400).json({ error: 'Subtitles list cannot be empty.' });
+  }
+
+  const source: 'youtube-transcript' | 'imported' =
+    req.body?.source === 'youtube-transcript' ? 'youtube-transcript' : 'imported';
+  const language =
+    typeof req.body?.language === 'string' && req.body.language.trim()
+      ? req.body.language.trim().slice(0, 20)
+      : 'fr';
+  const summary =
+    typeof req.body?.summary === 'string' && req.body.summary.trim()
+      ? req.body.summary.trim().slice(0, 1000)
+      : `Saved ${subtitles.length} caption segments.`;
+
+  const videos = await readLibrary();
+  const idx = videos.findIndex((v) => v.id === videoId);
+  if (idx === -1) {
+    return res.status(404).json({ error: 'Video not found in your saved library.' });
+  }
+
+  const updated: SavedVideo = {
+    ...videos[idx],
+    subtitles,
+    subtitleSource: source,
+    subtitleLanguage: language,
+    summary,
+  };
+  videos[idx] = updated;
+  await writeLibrary(videos);
+  return res.json({ video: updated, videos });
 });
 
 // Fetch real YouTube metadata via oEmbed when pasting a custom URL
@@ -378,30 +446,24 @@ app.get('/api/videos/meta', async (req, res) => {
   }
 
   try {
-    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(
-      `https://www.youtube.com/watch?v=${videoId}`
-    )}&format=json`;
-    const resp = await fetch(oembedUrl, { signal: AbortSignal.timeout(5000) });
-
-    if (!resp.ok) {
+    const meta = await fetchYoutubeOEmbed(videoId);
+    return res.json({
+      id: videoId,
+      title: meta.title,
+      channel: meta.channel,
+      duration: '—',
+      level: inferLevel(meta.title, ''),
+      thumbnail: meta.thumbnail,
+      description: `Loaded from YouTube (${meta.channel}).`,
+      tags: ['YouTube', 'Français'],
+      hasCaptions: true,
+    });
+  } catch (err: any) {
+    if (err?.message === 'NOT_FOUND') {
       return res.status(404).json({
         error: 'This YouTube video was not found or cannot be embedded.',
       });
     }
-
-    const meta = await resp.json();
-    return res.json({
-      id: videoId,
-      title: meta.title || `YouTube Video (${videoId})`,
-      channel: meta.author_name || 'YouTube Creator',
-      duration: '—',
-      level: inferLevel(meta.title || '', ''),
-      thumbnail: meta.thumbnail_url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-      description: `Loaded from YouTube (${meta.author_name || 'Creator'}).`,
-      tags: ['YouTube', 'Français'],
-      hasCaptions: true,
-    } satisfies VideoItem);
-  } catch {
     return res.status(502).json({ error: 'Could not verify video metadata from YouTube.' });
   }
 });
@@ -435,7 +497,6 @@ app.post('/api/videos/subtitles', async (req, res) => {
           rawTranscript = await YoutubeTranscript.fetchTranscript(videoId, { lang: frenchVariant });
           selectedLang = frenchVariant;
         } else {
-          // Fall back to the video's default track (still real youtube-transcript, no AI)
           rawTranscript = await YoutubeTranscript.fetchTranscript(videoId);
           selectedLang = rawTranscript[0]?.lang || availableLanguages[0] || 'auto';
         }
@@ -485,23 +546,20 @@ app.post('/api/videos/subtitles', async (req, res) => {
     });
   }
 
-  // Translate the real extracted lines into English in real time
-  let summary = `Loaded ${subtitles.length} caption segments via youtube-transcript (${selectedLang}).`;
-  let translationPending = false;
+  const summary = `Loaded ${subtitles.length} caption segments via youtube-transcript (${selectedLang}). Translate snippets on demand.`;
 
-  try {
-    const frenchLines = subtitles.slice(0, 60).map((s) => s.french);
-    const { translations, summary: aiSummary } = await translateLinesWithGemini(frenchLines);
-    subtitles.slice(0, 60).forEach((sub, i) => {
-      if (translations[i]) sub.english = translations[i];
-    });
-    if (subtitles.length > 60) {
-      translationPending = true;
-    }
-    if (aiSummary) summary = aiSummary;
-  } catch (transErr: any) {
-    console.warn('Translation step failed:', transErr?.message || transErr);
-    translationPending = true;
+  // Persist fetched subtitles into the saved library if the video is saved server-side
+  const videos = await readLibrary();
+  const idx = videos.findIndex((v) => v.id === videoId);
+  if (idx !== -1) {
+    videos[idx] = {
+      ...videos[idx],
+      subtitles,
+      subtitleSource: 'youtube-transcript',
+      subtitleLanguage: selectedLang,
+      summary,
+    };
+    await writeLibrary(videos);
   }
 
   return res.json({
@@ -510,7 +568,6 @@ app.post('/api/videos/subtitles', async (req, res) => {
     source: 'youtube-transcript',
     language: selectedLang,
     availableLanguages,
-    translationPending,
   });
 });
 
@@ -584,7 +641,7 @@ app.post('/api/videos/timedtext-url', async (req, res) => {
   }
 });
 
-// Translate a batch of real subtitle lines (used for on-demand / imported SRT/VTT translation)
+// Translate a batch of real subtitle lines (on-demand snippet or batch translation)
 app.post('/api/ai/translate', async (req, res) => {
   const lines = req.body?.lines;
   if (!Array.isArray(lines) || lines.length === 0) {
