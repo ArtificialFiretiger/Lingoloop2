@@ -506,6 +506,176 @@ apiRouter.put('/library/videos/:videoId/subtitles', async (req, res) => {
   return res.json({ video: updated, videos });
 });
 
+const ALLOWED_LEVELS = new Set<SavedVideo['level']>([
+  'Débutant',
+  'Intermédiaire',
+  'Avancé',
+  'Tous niveaux',
+]);
+const MAX_IMPORT_VIDEOS = 200;
+
+function sanitizeImportedVideo(raw: unknown): SavedVideo | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const videoId = extractVideoId(obj.id ?? obj.youtubeUrl ?? obj.url);
+  if (!videoId) return null;
+
+  const title =
+    typeof obj.title === 'string' && obj.title.trim()
+      ? obj.title.trim().slice(0, 200)
+      : `YouTube Video (${videoId})`;
+  const channel =
+    typeof obj.channel === 'string' && obj.channel.trim()
+      ? obj.channel.trim().slice(0, 120)
+      : 'YouTube Creator';
+  const duration =
+    typeof obj.duration === 'string' && obj.duration.trim()
+      ? obj.duration.trim().slice(0, 20)
+      : '—';
+  const level: SavedVideo['level'] =
+    typeof obj.level === 'string' && ALLOWED_LEVELS.has(obj.level as SavedVideo['level'])
+      ? (obj.level as SavedVideo['level'])
+      : inferLevel(title, '');
+  const thumbnail =
+    typeof obj.thumbnail === 'string' && obj.thumbnail.startsWith('https://')
+      ? obj.thumbnail.trim().slice(0, 500)
+      : `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  const description =
+    typeof obj.description === 'string' && obj.description.trim()
+      ? obj.description.trim().slice(0, 1000)
+      : `Saved from ${channel}.`;
+  const tags = Array.isArray(obj.tags)
+    ? obj.tags
+        .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        .map((t) => t.trim().slice(0, 40))
+        .slice(0, 10)
+    : ['YouTube', 'Français'];
+
+  const subtitles = sanitizeSubtitles(obj.subtitles);
+  const rawSource = obj.subtitleSource ?? obj.source;
+  const subtitleSource: SavedVideo['subtitleSource'] =
+    subtitles.length > 0
+      ? rawSource === 'youtube-transcript'
+        ? 'youtube-transcript'
+        : 'imported'
+      : null;
+  const rawLang = obj.subtitleLanguage ?? obj.language;
+  const subtitleLanguage =
+    subtitles.length > 0
+      ? typeof rawLang === 'string' && rawLang.trim()
+        ? rawLang.trim().slice(0, 20)
+        : 'fr'
+      : null;
+  const summary =
+    typeof obj.summary === 'string' && obj.summary.trim()
+      ? obj.summary.trim().slice(0, 1000)
+      : subtitles.length > 0
+        ? `Imported ${subtitles.length} caption segments.`
+        : description;
+  const addedAt =
+    typeof obj.addedAt === 'string' && obj.addedAt.trim() && !Number.isNaN(Date.parse(obj.addedAt))
+      ? new Date(obj.addedAt).toISOString()
+      : new Date().toISOString();
+
+  return {
+    id: videoId,
+    title,
+    channel,
+    duration,
+    level,
+    thumbnail,
+    description,
+    tags: tags.length > 0 ? tags : ['YouTube', 'Français'],
+    hasCaptions: typeof obj.hasCaptions === 'boolean' ? obj.hasCaptions : true,
+    addedAt,
+    subtitles,
+    subtitleSource,
+    subtitleLanguage,
+    summary,
+  };
+}
+
+apiRouter.post('/library/import', async (req, res) => {
+  const rawList = Array.isArray(req.body?.videos)
+    ? req.body.videos
+    : Array.isArray(req.body)
+      ? req.body
+      : null;
+  if (!rawList || rawList.length === 0) {
+    return res.status(400).json({ error: 'Provide a non-empty list of videos to import.' });
+  }
+  if (rawList.length > MAX_IMPORT_VIDEOS) {
+    return res
+      .status(400)
+      .json({ error: `Import limit is ${MAX_IMPORT_VIDEOS} videos per file.` });
+  }
+
+  const mode: 'merge' | 'replace' = req.body?.mode === 'replace' ? 'replace' : 'merge';
+
+  const deduped = new Map<string, SavedVideo>();
+  let skippedCount = 0;
+  for (const entry of rawList) {
+    const clean = sanitizeImportedVideo(entry);
+    if (!clean) {
+      skippedCount++;
+      continue;
+    }
+    deduped.set(clean.id, clean);
+  }
+
+  if (deduped.size === 0) {
+    return res
+      .status(400)
+      .json({ error: 'No valid YouTube videos were found in the import file.' });
+  }
+
+  let importedCount = 0;
+  let updatedCount = 0;
+  let nextVideos: SavedVideo[];
+
+  if (mode === 'replace') {
+    nextVideos = Array.from(deduped.values());
+    importedCount = nextVideos.length;
+  } else {
+    const existing = await readLibrary();
+    const existingById = new Map<string, number>();
+    nextVideos = existing.map((v, i) => {
+      existingById.set(v.id, i);
+      return v;
+    });
+
+    const newlyAdded: SavedVideo[] = [];
+    for (const incoming of deduped.values()) {
+      const idx = existingById.get(incoming.id);
+      if (idx === undefined) {
+        newlyAdded.push(incoming);
+        importedCount++;
+      } else {
+        const prev = nextVideos[idx];
+        nextVideos[idx] = {
+          ...prev,
+          title: incoming.title || prev.title,
+          channel: incoming.channel || prev.channel,
+          level: incoming.level || prev.level,
+          thumbnail: incoming.thumbnail || prev.thumbnail,
+          description: incoming.description || prev.description,
+          subtitles: incoming.subtitles.length > 0 ? incoming.subtitles : prev.subtitles,
+          subtitleSource:
+            incoming.subtitles.length > 0 ? incoming.subtitleSource : prev.subtitleSource,
+          subtitleLanguage:
+            incoming.subtitles.length > 0 ? incoming.subtitleLanguage : prev.subtitleLanguage,
+          summary: incoming.subtitles.length > 0 ? incoming.summary : prev.summary,
+        };
+        updatedCount++;
+      }
+    }
+    nextVideos = [...newlyAdded, ...nextVideos];
+  }
+
+  await writeLibrary(nextVideos);
+  return res.json({ importedCount, updatedCount, skippedCount, videos: nextVideos });
+});
+
 // Fetch real YouTube metadata via oEmbed when pasting a custom URL
 apiRouter.get('/videos/meta', async (req, res) => {
   const videoId = extractVideoId(req.query.id);

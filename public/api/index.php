@@ -751,6 +751,162 @@ if ($method === 'PUT' && preg_match('#^/library/videos/([^/]+)/subtitles$#', $ro
     sendJson(200, array('video' => $updated, 'videos' => $videos));
 }
 
+// POST /api/library/import
+if ($method === 'POST' && $route === '/library/import') {
+    $body = readJsonBody();
+    $rawList = null;
+    if (isset($body['videos']) && is_array($body['videos'])) {
+        $rawList = $body['videos'];
+    } elseif (array_keys($body) === range(0, count($body) - 1) && count($body) > 0) {
+        $rawList = $body;
+    }
+
+    if (!is_array($rawList) || count($rawList) === 0) {
+        sendJson(400, array('error' => 'Provide a non-empty list of videos to import.'));
+    }
+    if (count($rawList) > 200) {
+        sendJson(400, array('error' => 'Import limit is 200 videos per file.'));
+    }
+
+    $mode = (isset($body['mode']) && $body['mode'] === 'replace') ? 'replace' : 'merge';
+    $allowedLevels = array('Débutant', 'Intermédiaire', 'Avancé', 'Tous niveaux');
+
+    $deduped = array();
+    $skippedCount = 0;
+
+    foreach ($rawList as $entry) {
+        if (!is_array($entry)) {
+            $skippedCount++;
+            continue;
+        }
+        $rawId = isset($entry['id']) ? $entry['id'] : (isset($entry['youtubeUrl']) ? $entry['youtubeUrl'] : (isset($entry['url']) ? $entry['url'] : null));
+        $videoId = extractVideoId($rawId);
+        if ($videoId === null) {
+            $skippedCount++;
+            continue;
+        }
+
+        $title = (isset($entry['title']) && is_string($entry['title']) && trim($entry['title']) !== '')
+            ? substrSafe(trim($entry['title']), 200)
+            : 'YouTube Video (' . $videoId . ')';
+        $channel = (isset($entry['channel']) && is_string($entry['channel']) && trim($entry['channel']) !== '')
+            ? substrSafe(trim($entry['channel']), 120)
+            : 'YouTube Creator';
+        $duration = (isset($entry['duration']) && is_string($entry['duration']) && trim($entry['duration']) !== '')
+            ? substrSafe(trim($entry['duration']), 20)
+            : '—';
+        $level = (isset($entry['level']) && is_string($entry['level']) && in_array($entry['level'], $allowedLevels, true))
+            ? $entry['level']
+            : inferLevel($title, '');
+        $thumbnail = (isset($entry['thumbnail']) && is_string($entry['thumbnail']) && strpos($entry['thumbnail'], 'https://') === 0)
+            ? substrSafe(trim($entry['thumbnail']), 500)
+            : 'https://i.ytimg.com/vi/' . $videoId . '/hqdefault.jpg';
+        $description = (isset($entry['description']) && is_string($entry['description']) && trim($entry['description']) !== '')
+            ? substrSafe(trim($entry['description']), 1000)
+            : 'Saved from ' . $channel . '.';
+
+        $tags = array();
+        if (isset($entry['tags']) && is_array($entry['tags'])) {
+            foreach ($entry['tags'] as $tag) {
+                if (is_string($tag) && trim($tag) !== '') {
+                    $tags[] = substrSafe(trim($tag), 40);
+                    if (count($tags) >= 10) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (count($tags) === 0) {
+            $tags = array('YouTube', 'Français');
+        }
+
+        $subtitles = sanitizeSubtitles(isset($entry['subtitles']) ? $entry['subtitles'] : null);
+        $rawSource = isset($entry['subtitleSource']) ? $entry['subtitleSource'] : (isset($entry['source']) ? $entry['source'] : 'imported');
+        $subtitleSource = count($subtitles) > 0
+            ? ($rawSource === 'youtube-transcript' ? 'youtube-transcript' : 'imported')
+            : null;
+        $rawLang = isset($entry['subtitleLanguage']) ? $entry['subtitleLanguage'] : (isset($entry['language']) ? $entry['language'] : 'fr');
+        $subtitleLanguage = count($subtitles) > 0
+            ? (is_string($rawLang) && trim($rawLang) !== '' ? substrSafe(trim($rawLang), 20) : 'fr')
+            : null;
+        $summary = (isset($entry['summary']) && is_string($entry['summary']) && trim($entry['summary']) !== '')
+            ? substrSafe(trim($entry['summary']), 1000)
+            : (count($subtitles) > 0 ? 'Imported ' . count($subtitles) . ' caption segments.' : $description);
+        $addedAt = (isset($entry['addedAt']) && is_string($entry['addedAt']) && strtotime($entry['addedAt']) !== false)
+            ? gmdate('Y-m-d\TH:i:s.000\Z', strtotime($entry['addedAt']))
+            : gmdate('Y-m-d\TH:i:s.000\Z');
+
+        $deduped[$videoId] = array(
+            'id' => $videoId,
+            'title' => $title,
+            'channel' => $channel,
+            'duration' => $duration,
+            'level' => $level,
+            'thumbnail' => $thumbnail,
+            'description' => $description,
+            'tags' => $tags,
+            'hasCaptions' => isset($entry['hasCaptions']) ? (bool)$entry['hasCaptions'] : true,
+            'addedAt' => $addedAt,
+            'subtitles' => $subtitles,
+            'subtitleSource' => $subtitleSource,
+            'subtitleLanguage' => $subtitleLanguage,
+            'summary' => $summary,
+        );
+    }
+
+    if (count($deduped) === 0) {
+        sendJson(400, array('error' => 'No valid YouTube videos were found in the import file.'));
+    }
+
+    $importedCount = 0;
+    $updatedCount = 0;
+
+    if ($mode === 'replace') {
+        $nextVideos = array_values($deduped);
+        $importedCount = count($nextVideos);
+    } else {
+        $existing = readLibrary();
+        $existingById = array();
+        foreach ($existing as $i => $v) {
+            $existingById[$v['id']] = $i;
+        }
+        $nextVideos = $existing;
+        $newlyAdded = array();
+
+        foreach ($deduped as $vid => $incoming) {
+            if (!isset($existingById[$vid])) {
+                $newlyAdded[] = $incoming;
+                $importedCount++;
+            } else {
+                $idx = $existingById[$vid];
+                $prev = $nextVideos[$idx];
+                $hasNewSubs = count($incoming['subtitles']) > 0;
+                $nextVideos[$idx] = array_merge($prev, array(
+                    'title' => $incoming['title'] !== '' ? $incoming['title'] : $prev['title'],
+                    'channel' => $incoming['channel'] !== '' ? $incoming['channel'] : $prev['channel'],
+                    'level' => $incoming['level'] !== '' ? $incoming['level'] : $prev['level'],
+                    'thumbnail' => $incoming['thumbnail'] !== '' ? $incoming['thumbnail'] : $prev['thumbnail'],
+                    'description' => $incoming['description'] !== '' ? $incoming['description'] : $prev['description'],
+                    'subtitles' => $hasNewSubs ? $incoming['subtitles'] : (isset($prev['subtitles']) ? $prev['subtitles'] : array()),
+                    'subtitleSource' => $hasNewSubs ? $incoming['subtitleSource'] : (isset($prev['subtitleSource']) ? $prev['subtitleSource'] : null),
+                    'subtitleLanguage' => $hasNewSubs ? $incoming['subtitleLanguage'] : (isset($prev['subtitleLanguage']) ? $prev['subtitleLanguage'] : null),
+                    'summary' => $hasNewSubs ? $incoming['summary'] : (isset($prev['summary']) ? $prev['summary'] : ''),
+                ));
+                $updatedCount++;
+            }
+        }
+        $nextVideos = array_merge($newlyAdded, $nextVideos);
+    }
+
+    writeLibrary($nextVideos);
+    sendJson(200, array(
+        'importedCount' => $importedCount,
+        'updatedCount' => $updatedCount,
+        'skippedCount' => $skippedCount,
+        'videos' => $nextVideos,
+    ));
+}
+
 // GET /api/videos/meta
 if ($method === 'GET' && $route === '/videos/meta') {
     $videoId = extractVideoId(isset($_GET['id']) ? $_GET['id'] : null);

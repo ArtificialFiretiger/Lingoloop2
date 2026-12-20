@@ -8,7 +8,7 @@ Add French YouTube videos to your personal server-side library, attach subtitles
 - **YouTube Subtitle Extraction (`youtube-transcript`)**: Extracts authentic video captions via `youtube-transcript` without any AI fallback for subtitles. Supports French (`fr`, `fr-*`) and falls back to the video's default track if a French track isn't listed. When captions are returned, they are automatically saved to the video in the server library.
 - **Transcript / JSON3 / SRT / VTT Importer**: Paste YouTube `json3` caption JSON, a `timedtext` URL from DevTools, copy-pasted YouTube *"Show transcript"* text, or upload `.json` / `.json3` / `.srt` / `.vtt` / `.txt` files directly. Loaded immediately with timestamps preserved and no upfront AI translation—translate individual snippets (or batches of up to 60 via **Translate All**) on demand later, with translations saved back to the server. Includes an in-app **How to add SRT / JSON3?** popup guide with DevTools steps and copyable `json3` / `.srt` examples.
 - **On-Demand Translation & Word Lookup**: Translates French caption lines to English on the server using Gemini (`@google/genai`), with click-to-lookup dictionary cards, IPA pronunciation, Web Speech audio, and a `localStorage`-persisted vocabulary flashcard deck.
-- **Synced YouTube IFrame Player**: Uses the official YouTube IFrame Player API (`youtube-nocookie.com`) for real-time subtitle highlighting, click-to-seek, playback speed control (`0.75x`, `1x`, `1.25x`), segment looping, and French CC defaults.
+- **Synced YouTube IFrame Player**: Uses the official YouTube IFrame Player API (`youtube-nocookie.com`) for real-time subtitle highlighting, click-to-seek, playback speed control (`0.75x`, `1x`, `1.25x`), segment looping, per-video subtitle timing sync (`-5s` / `-1s` / `-0.5s` / `+0.5s` / `+1s` / `+5s` saved in `localStorage`), and French CC defaults.
 - **Comprehension Quizzes**: Generates a 3-question French listening comprehension quiz from the active video context.
 
 ## Running Locally
@@ -28,10 +28,13 @@ Add French YouTube videos to your personal server-side library, attach subtitles
 
 ## Server Storage
 
+- **Import & Export Library**: Back up or move your saved YouTube links, channel metadata, uploaded subtitles, and any saved translations as portable JSON (full library or single video), with merge or replace import modes.
+
 User-added videos, channels, and saved subtitles persist in `data/library.json` (gitignored) through the Express API. All client requests automatically resolve against Vite's `base` path (`/lingo/`), and the server mounts the API at both `/api/*` and `/lingo/api/*` (configurable via `APP_BASE_PATH`):
 - `GET /lingo/api/library` — load all saved videos and subtitles
 - `POST /lingo/api/library/videos` — add a YouTube video by URL or 11-character ID (fetches metadata via YouTube oEmbed)
 - `PUT /lingo/api/library/videos/:videoId/subtitles` — save or update uploaded/translated subtitles for a video
+- `POST /lingo/api/library/import` — bulk-import exported YouTube links and subtitles (`merge` or `replace`)
 - `DELETE /lingo/api/library/videos/:videoId` — remove a video and its subtitles
 
 ## Deploying to a PHP Subdirectory (`/lingo/`)

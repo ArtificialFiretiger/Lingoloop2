@@ -2,6 +2,7 @@ import React, { useRef, useEffect } from 'react';
 import { SubtitleErrorCode, SubtitleItem } from '../types';
 import {
   AlertCircle,
+  Clock,
   ExternalLink,
   FileText,
   Languages,
@@ -27,6 +28,8 @@ interface SubtitleViewerProps {
   onOpenSrtGuide: () => void;
   onTranslateMissing: () => void;
   onTranslateLine?: (item: SubtitleItem) => void;
+  subtitleDelay?: number;
+  onSubtitleDelayChange?: (nextDelay: number) => void;
   error?: string | null;
   errorCode?: SubtitleErrorCode | null;
 }
@@ -49,14 +52,26 @@ export const SubtitleViewer: React.FC<SubtitleViewerProps> = ({
   onOpenSrtGuide,
   onTranslateMissing,
   onTranslateLine,
+  subtitleDelay = 0,
+  onSubtitleDelayChange,
   error,
   errorCode,
 }) => {
   const activeRef = useRef<HTMLDivElement>(null);
 
+  // VLC-style convention: positive delay shows subtitles later; negative shows them earlier.
+  const effectiveTime = currentTime - subtitleDelay;
   const activeIndex = subtitles.findIndex(
-    (sub) => currentTime >= sub.startTime && currentTime < sub.endTime
+    (sub) => effectiveTime >= sub.startTime && effectiveTime < sub.endTime
   );
+
+  const adjustDelay = (delta: number) => {
+    if (!onSubtitleDelayChange) return;
+    const next = Math.max(-60, Math.min(60, Math.round((subtitleDelay + delta) * 10) / 10));
+    onSubtitleDelayChange(Object.is(next, -0) ? 0 : next);
+  };
+
+  const formattedDelay = `${subtitleDelay > 0 ? '+' : ''}${subtitleDelay.toFixed(1)}s`;
 
   useEffect(() => {
     if (activeRef.current) {
@@ -131,6 +146,64 @@ export const SubtitleViewer: React.FC<SubtitleViewerProps> = ({
         </div>
       </div>
 
+      {/* Subtitle timing sync bar */}
+      {subtitles.length > 0 && onSubtitleDelayChange && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/30">
+          <div
+            className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400"
+            title="Use − to show subtitles earlier or + to delay subtitles later to match the dialogue"
+          >
+            <Clock className="w-3.5 h-3.5 shrink-0" />
+            <span className="font-medium text-slate-600 dark:text-slate-300">Sync</span>
+            {subtitleDelay !== 0 && (
+              <span className="text-indigo-600 dark:text-indigo-400 font-medium whitespace-nowrap">
+                {Math.abs(subtitleDelay).toFixed(1)}s {subtitleDelay > 0 ? 'later' : 'earlier'}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1">
+            {[-5, -1, -0.5].map((step) => (
+              <button
+                key={step}
+                type="button"
+                onClick={() => adjustDelay(step)}
+                title={`Show subtitles ${Math.abs(step)}s earlier`}
+                className="px-1.5 py-1 text-[11px] font-mono tabular-nums font-medium rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors"
+              >
+                {step}s
+              </button>
+            ))}
+
+            <button
+              type="button"
+              onClick={() => onSubtitleDelayChange(0)}
+              disabled={subtitleDelay === 0}
+              title={subtitleDelay === 0 ? 'Subtitles aligned with video' : 'Reset sync offset to 0.0s'}
+              className={`min-w-[46px] px-1.5 py-1 text-[11px] font-mono tabular-nums font-semibold rounded-md transition-colors ${
+                subtitleDelay !== 0
+                  ? 'bg-indigo-600 text-white hover:bg-indigo-500 cursor-pointer'
+                  : 'bg-slate-100 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 cursor-default'
+              }`}
+            >
+              {formattedDelay}
+            </button>
+
+            {[0.5, 1, 5].map((step) => (
+              <button
+                key={step}
+                type="button"
+                onClick={() => adjustDelay(step)}
+                title={`Delay subtitles ${step}s later`}
+                className="px-1.5 py-1 text-[11px] font-mono tabular-nums font-medium rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors"
+              >
+                +{step}s
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Subtitles scrollable list */}
       <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
         {loading ? (
@@ -201,7 +274,7 @@ export const SubtitleViewer: React.FC<SubtitleViewerProps> = ({
               <div
                 key={sub.id}
                 ref={isActive ? activeRef : null}
-                onClick={() => onSeek(sub.startTime)}
+                onClick={() => onSeek(Math.max(0, sub.startTime + subtitleDelay))}
                 className={`p-3.5 rounded-xl cursor-pointer transition-colors border ${
                   isActive
                     ? 'bg-indigo-50 dark:bg-indigo-950/50 border-indigo-400 dark:border-indigo-500/60'

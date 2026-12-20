@@ -14,11 +14,19 @@ import { VocabularyDeck } from './components/VocabularyDeck';
 import { QuizModal } from './components/QuizModal';
 import { AddVideoModal } from './components/AddVideoModal';
 import { SrtGuideModal } from './components/SrtGuideModal';
+import {
+  ImportExportModal,
+  buildExportBundle,
+  downloadJsonFile,
+  makeSafeFilename,
+} from './components/ImportExportModal';
 import { extractYoutubeVideoId } from './utils/transcriptParser';
 import { apiUrl } from './utils/api';
 import {
   AlertCircle,
   Award,
+  CheckCircle2,
+  Download,
   FileText,
   Film,
   Link as LinkIcon,
@@ -26,10 +34,12 @@ import {
   Play,
   Plus,
   Trash2,
+  Upload,
 } from 'lucide-react';
 
 const VOCAB_STORAGE_KEY = 'cinefrancais_vocab_v1';
 const THEME_STORAGE_KEY = 'cinefrancais_theme_v1';
+const OFFSET_STORAGE_KEY = 'cinefrancais_subtitle_offsets_v1';
 
 const INITIAL_VOCAB: VocabularyItem[] = [
   {
@@ -87,10 +97,27 @@ export default function App() {
   const [playbackRate, setPlaybackRate] = useState(1.0);
   const [isLooping, setIsLooping] = useState(false);
   const [showEnglish, setShowEnglish] = useState(true);
+  const [subtitleDelays, setSubtitleDelays] = useState<Record<string, number>>(() => {
+    try {
+      const saved = localStorage.getItem(OFFSET_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, number>;
+        }
+      }
+    } catch {
+      // ignore corrupted storage
+    }
+    return {};
+  });
 
   // Modals
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [addModalInitialTab, setAddModalInitialTab] = useState<'add' | 'paste'>('add');
+  const [importExportOpen, setImportExportOpen] = useState(false);
+  const [importExportTab, setImportExportTab] = useState<'import' | 'export'>('import');
+  const [importNotice, setImportNotice] = useState<string | null>(null);
   const [srtGuideOpen, setSrtGuideOpen] = useState(false);
   const [vocabModalOpen, setVocabModalOpen] = useState(false);
   const [quizModalOpen, setQuizModalOpen] = useState(false);
@@ -168,6 +195,30 @@ export default function App() {
       // ignore storage errors
     }
   }, [vocabulary]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(OFFSET_STORAGE_KEY, JSON.stringify(subtitleDelays));
+    } catch {
+      // ignore storage errors
+    }
+  }, [subtitleDelays]);
+
+  const currentSubtitleDelay = currentVideoId ? (subtitleDelays[currentVideoId] ?? 0) : 0;
+
+  const handleSubtitleDelayChange = useCallback((nextDelay: number) => {
+    const activeId = currentVideoIdRef.current;
+    if (!activeId) return;
+    setSubtitleDelays((prev) => {
+      if (nextDelay === 0) {
+        if (!(activeId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[activeId];
+        return copy;
+      }
+      return { ...prev, [activeId]: nextDelay };
+    });
+  }, []);
 
   const fetchSubtitlesForVideo = useCallback(async (video: Video) => {
     subtitleAbortRef.current?.abort();
@@ -402,16 +453,21 @@ export default function App() {
   const handleTimeUpdate = useCallback(
     (time: number) => {
       if (isLooping && subtitles.length > 0) {
-        const activeSub = subtitles.find((s) => currentTime >= s.startTime && currentTime < s.endTime);
-        if (activeSub && time >= activeSub.endTime) {
-          setCurrentTime(activeSub.startTime);
-          setSeekRequest({ time: activeSub.startTime, nonce: Date.now() });
+        const effectiveCurrent = currentTime - currentSubtitleDelay;
+        const effectiveNext = time - currentSubtitleDelay;
+        const activeSub = subtitles.find(
+          (s) => effectiveCurrent >= s.startTime && effectiveCurrent < s.endTime
+        );
+        if (activeSub && effectiveNext >= activeSub.endTime) {
+          const loopStart = Math.max(0, activeSub.startTime + currentSubtitleDelay);
+          setCurrentTime(loopStart);
+          setSeekRequest({ time: loopStart, nonce: Date.now() });
           return;
         }
       }
       setCurrentTime(time);
     },
-    [isLooping, subtitles, currentTime]
+    [isLooping, subtitles, currentTime, currentSubtitleDelay]
   );
 
   const handleSeek = useCallback((time: number) => {
@@ -564,6 +620,48 @@ export default function App() {
     setAddModalOpen(true);
   };
 
+  const openImportExport = (tab: 'import' | 'export') => {
+    setImportExportTab(tab);
+    setImportExportOpen(true);
+  };
+
+  const handleLibraryImported = (
+    nextVideos: Video[],
+    result: { importedCount: number; updatedCount: number; skippedCount: number }
+  ) => {
+    setLibrary(nextVideos);
+    setLibraryError(null);
+    const parts: string[] = [];
+    if (result.importedCount > 0) {
+      parts.push(`added ${result.importedCount}`);
+    }
+    if (result.updatedCount > 0) {
+      parts.push(`updated ${result.updatedCount}`);
+    }
+    if (result.skippedCount > 0) {
+      parts.push(`skipped ${result.skippedCount}`);
+    }
+    setImportNotice(
+      parts.length > 0 ? `Library imported (${parts.join(', ')}).` : 'Library imported.'
+    );
+    if (nextVideos.length > 0) {
+      const stillPresent = nextVideos.find((v) => v.id === currentVideoIdRef.current);
+      activateVideo(stillPresent ?? nextVideos[0]);
+    } else {
+      setCurrentVideoId(null);
+      setSubtitles([]);
+      setSubtitleSource(null);
+      setSubtitleLang(null);
+      setSummary('');
+    }
+  };
+
+  const handleExportActiveVideo = () => {
+    if (!currentVideo) return;
+    const filename = makeSafeFilename(currentVideo.title, currentVideo.id);
+    downloadJsonFile(buildExportBundle([currentVideo]), `cinefrancais-${filename}.json`);
+  };
+
   return (
     <div id="top" className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors">
       <Navbar
@@ -586,6 +684,22 @@ export default function App() {
           <div className="px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
             <span>{saveWarning}</span>
+          </div>
+        )}
+
+        {importNotice && (
+          <div className="px-4 py-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 text-xs text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              <span>{importNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setImportNotice(null)}
+              className="text-emerald-800 dark:text-emerald-200 font-semibold hover:underline shrink-0"
+            >
+              Dismiss
+            </button>
           </div>
         )}
 
@@ -655,13 +769,22 @@ export default function App() {
               )}
             </form>
 
-            <button
-              type="button"
-              onClick={() => setSrtGuideOpen(true)}
-              className="text-xs font-medium text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors"
-            >
-              How to add SRT / JSON3?
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-4">
+              <button
+                type="button"
+                onClick={() => openImportExport('import')}
+                className="text-xs font-medium text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors"
+              >
+                Import Library JSON
+              </button>
+              <button
+                type="button"
+                onClick={() => setSrtGuideOpen(true)}
+                className="text-xs font-medium text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors"
+              >
+                How to add SRT / JSON3?
+              </button>
+            </div>
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
@@ -712,6 +835,14 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      onClick={handleExportActiveVideo}
+                      className="px-3.5 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-xl transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Export</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setSrtGuideOpen(true)}
                       className="text-xs font-medium text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors whitespace-nowrap"
                     >
@@ -751,6 +882,8 @@ export default function App() {
                 onOpenSrtGuide={() => setSrtGuideOpen(true)}
                 onTranslateMissing={handleTranslateMissing}
                 onTranslateLine={handleTranslateLine}
+                subtitleDelay={currentSubtitleDelay}
+                onSubtitleDelayChange={handleSubtitleDelayChange}
                 error={subtitleError}
                 errorCode={subtitleErrorCode}
               />
@@ -769,14 +902,33 @@ export default function App() {
                 Channels and videos you have added, stored on the server with any uploaded subtitles.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => openAddModal('add')}
-              className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Add YouTube Video</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => openImportExport('import')}
+                className="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Import</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openImportExport('export')}
+                disabled={library.length === 0}
+                className="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openAddModal('add')}
+                className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Add YouTube Video</span>
+              </button>
+            </div>
           </div>
 
           {channels.length > 1 && (
@@ -901,6 +1053,16 @@ export default function App() {
           onVideoAdded={handleVideoAdded}
           onCustomTranscript={handleCustomTranscript}
           onOpenSrtGuide={() => setSrtGuideOpen(true)}
+        />
+      )}
+
+      {importExportOpen && (
+        <ImportExportModal
+          initialTab={importExportTab}
+          videos={library}
+          activeVideo={currentVideo}
+          onClose={() => setImportExportOpen(false)}
+          onLibraryImported={handleLibraryImported}
         />
       )}
 
