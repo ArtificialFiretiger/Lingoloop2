@@ -474,6 +474,13 @@ function parseYoutubeCaptionPayload($rawBody) {
     return $items;
 }
 
+define('TRANSLATE_USER_AGENT', 'CineFrancais/1.0 (https://www.artificialfiretiger.com/lingo/)');
+define('MINT_TRANSLATE_URL', 'https://translate.wmcloud.org/api/translate');
+define('MYMEMORY_TRANSLATE_URL', 'https://api.mymemory.translated.net/get');
+define('WIKTIONARY_DEF_URL', 'https://en.wiktionary.org/api/rest_v1/page/definition/');
+define('FR_WIKTIONARY_API_URL', 'https://fr.wiktionary.org/w/api.php');
+define('TRANSLATE_CHUNK_SIZE', 12);
+
 function getAppConfig() {
     static $config = null;
     if ($config !== null) {
@@ -481,55 +488,22 @@ function getAppConfig() {
     }
 
     $config = array(
-        'GEMINI_API_KEY' => '',
-        'GEMINI_MODEL' => 'gemini-3.5-flash-lite',
+        'TRANSLATE_EMAIL' => '',
     );
 
-    $envKey = getenv('GEMINI_API_KEY');
-    if (is_string($envKey) && trim($envKey) !== '') {
-        $config['GEMINI_API_KEY'] = trim($envKey);
-    } elseif (isset($_ENV['GEMINI_API_KEY']) && trim((string)$_ENV['GEMINI_API_KEY']) !== '') {
-        $config['GEMINI_API_KEY'] = trim((string)$_ENV['GEMINI_API_KEY']);
-    }
-
-    $envModel = getenv('GEMINI_MODEL');
-    if (is_string($envModel) && trim($envModel) !== '') {
-        $config['GEMINI_MODEL'] = trim($envModel);
+    $envEmail = getenv('TRANSLATE_EMAIL');
+    if (is_string($envEmail) && trim($envEmail) !== '') {
+        $config['TRANSLATE_EMAIL'] = trim($envEmail);
+    } elseif (isset($_ENV['TRANSLATE_EMAIL']) && trim((string)$_ENV['TRANSLATE_EMAIL']) !== '') {
+        $config['TRANSLATE_EMAIL'] = trim((string)$_ENV['TRANSLATE_EMAIL']);
     }
 
     $configFile = __DIR__ . '/config.php';
     if (file_exists($configFile)) {
         $loaded = @include $configFile;
         if (is_array($loaded)) {
-            if ($config['GEMINI_API_KEY'] === '' && isset($loaded['GEMINI_API_KEY']) && trim((string)$loaded['GEMINI_API_KEY']) !== '') {
-                $config['GEMINI_API_KEY'] = trim((string)$loaded['GEMINI_API_KEY']);
-            }
-            if (isset($loaded['GEMINI_MODEL']) && trim((string)$loaded['GEMINI_MODEL']) !== '') {
-                $config['GEMINI_MODEL'] = trim((string)$loaded['GEMINI_MODEL']);
-            }
-        }
-    }
-
-    if ($config['GEMINI_API_KEY'] === '') {
-        $envFile = dirname(__DIR__) . '/.env';
-        if (file_exists($envFile) && is_readable($envFile)) {
-            $lines = @file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-            if (is_array($lines)) {
-                foreach ($lines as $line) {
-                    $trimmed = trim($line);
-                    if ($trimmed === '' || substr($trimmed, 0, 1) === '#' || strpos($trimmed, '=') === false) {
-                        continue;
-                    }
-                    $parts = explode('=', $trimmed, 2);
-                    $name = trim($parts[0]);
-                    $val = trim($parts[1]);
-                    $val = trim($val, "\"'");
-                    if ($name === 'GEMINI_API_KEY' && $val !== '') {
-                        $config['GEMINI_API_KEY'] = $val;
-                    } elseif ($name === 'GEMINI_MODEL' && $val !== '') {
-                        $config['GEMINI_MODEL'] = $val;
-                    }
-                }
+            if ($config['TRANSLATE_EMAIL'] === '' && isset($loaded['TRANSLATE_EMAIL']) && trim((string)$loaded['TRANSLATE_EMAIL']) !== '') {
+                $config['TRANSLATE_EMAIL'] = trim((string)$loaded['TRANSLATE_EMAIL']);
             }
         }
     }
@@ -537,95 +511,429 @@ function getAppConfig() {
     return $config;
 }
 
-function callGeminiJson($promptParts, $responseSchema) {
-    $cfg = getAppConfig();
-    if ($cfg['GEMINI_API_KEY'] === '') {
-        sendJson(503, array(
-            'error' => 'GEMINI_API_KEY is not configured on this PHP server. Copy api/config.example.php to api/config.php and add your key.',
-        ));
-    }
+function stripHtmlPlain($html) {
+    $withoutBlocks = preg_replace('/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/i', ' ', (string)$html);
+    $withoutTags = preg_replace('/<[^>]*>/u', ' ', (string)$withoutBlocks);
+    return preg_replace('/\s+([,.;:!?])/u', '$1', decodeHtmlText($withoutTags));
+}
 
-    $primaryModel = preg_replace('/[^a-zA-Z0-9._-]/', '', $cfg['GEMINI_MODEL']);
-    if ($primaryModel === '' || $primaryModel === 'gemini-2.5-flash') {
-        $primaryModel = 'gemini-3.5-flash-lite';
-    }
+function escapeHtmlText($text) {
+    return htmlspecialchars((string)$text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+}
 
-    $candidates = array($primaryModel);
-    if ($primaryModel !== 'gemini-3.5-flash-lite') {
-        $candidates[] = 'gemini-3.5-flash-lite';
+function lowerSafe($text) {
+    if (function_exists('mb_strtolower')) {
+        return mb_strtolower((string)$text, 'UTF-8');
     }
-    if ($primaryModel !== 'gemini-3.8-flash') {
-        $candidates[] = 'gemini-3.8-flash';
-    }
+    return strtolower((string)$text);
+}
 
-    $payload = array(
-        'contents' => array(
-            array(
-                'parts' => $promptParts,
-            ),
+function lengthSafe($text) {
+    if (function_exists('mb_strlen')) {
+        return mb_strlen((string)$text, 'UTF-8');
+    }
+    return strlen((string)$text);
+}
+
+function translateWithMinT($content, $format = 'text', $sourceLang = 'fr', $targetLang = 'en') {
+    $payload = json_encode(array(
+        'source_language' => $sourceLang,
+        'target_language' => $targetLang,
+        'content' => $content,
+        'format' => $format,
+    ));
+
+    $resp = httpRequest(
+        MINT_TRANSLATE_URL,
+        'POST',
+        array(
+            'Content-Type: application/json',
+            'Accept: application/json',
+            'User-Agent: ' . TRANSLATE_USER_AGENT,
         ),
-        'generationConfig' => array(
-            'responseMimeType' => 'application/json',
-            'responseSchema' => $responseSchema,
-        ),
+        $payload,
+        18,
+        2097152,
+        false
     );
-    $encodedPayload = json_encode($payload);
 
-    $lastMsg = 'Gemini API request failed.';
-    $lastStatus = 502;
+    if (!$resp['ok']) {
+        $status = (int)$resp['status'];
+        return array(
+            'ok' => false,
+            'error' => $status > 0
+                ? 'Free translator (Wikimedia MinT) returned HTTP ' . $status . '.'
+                : ($resp['error'] !== '' ? $resp['error'] : 'Could not reach Wikimedia MinT.'),
+        );
+    }
 
-    foreach ($candidates as $model) {
-        $url = 'https://generativelanguage.googleapis.com/v1beta/models/' . $model . ':generateContent';
-        for ($attempt = 0; $attempt < 2; $attempt++) {
-            $resp = httpRequest(
-                $url,
-                'POST',
-                array(
-                    'Content-Type: application/json',
-                    'x-goog-api-key: ' . $cfg['GEMINI_API_KEY'],
-                ),
-                $encodedPayload,
-                25,
-                2097152,
-                false
-            );
+    $data = json_decode($resp['body'], true);
+    if (!is_array($data) || !isset($data['translation']) || !is_string($data['translation'])) {
+        return array('ok' => false, 'error' => 'Unexpected response from free translator (Wikimedia MinT).');
+    }
 
-            if ($resp['ok']) {
-                $data = json_decode($resp['body'], true);
-                $text = '';
-                if (isset($data['candidates'][0]['content']['parts'][0]['text']) && is_string($data['candidates'][0]['content']['parts'][0]['text'])) {
-                    $text = $data['candidates'][0]['content']['parts'][0]['text'];
-                }
-                $parsed = json_decode($text, true);
-                if (!is_array($parsed)) {
-                    sendJson(502, array('error' => 'Received unexpected response format from Gemini API.'));
-                }
-                return $parsed;
-            }
+    return array('ok' => true, 'translation' => $data['translation']);
+}
 
-            $lastStatus = $resp['status'];
-            $lastMsg = 'Gemini API request failed (HTTP ' . $resp['status'] . ').';
-            $errData = json_decode($resp['body'], true);
-            if (is_array($errData) && isset($errData['error']['message']) && is_string($errData['error']['message'])) {
-                $lastMsg = $errData['error']['message'];
-            }
+function translateLineWithMyMemory($text, $sourceLang = 'fr', $targetLang = 'en') {
+    $cfg = getAppConfig();
+    $params = array(
+        'q' => $text,
+        'langpair' => $sourceLang . '|' . $targetLang,
+    );
+    if ($cfg['TRANSLATE_EMAIL'] !== '') {
+        $params['de'] = $cfg['TRANSLATE_EMAIL'];
+    }
+    $url = MYMEMORY_TRANSLATE_URL . '?' . http_build_query($params);
 
-            $isRetryable = ($resp['status'] === 429 || $resp['status'] === 500 || $resp['status'] === 502 || $resp['status'] === 503 || $resp['status'] === 504);
-            $isModelNotFound = ($resp['status'] === 404);
+    $resp = httpRequest(
+        $url,
+        'GET',
+        array(
+            'Accept: application/json',
+            'User-Agent: ' . TRANSLATE_USER_AGENT,
+        ),
+        null,
+        12,
+        1048576,
+        false
+    );
 
-            if ($isModelNotFound) {
-                break;
-            }
-            if (!$isRetryable) {
-                sendJson(502, array('error' => $lastMsg));
-            }
-            if ($attempt === 0) {
-                usleep(600000);
+    if (!$resp['ok']) {
+        $status = (int)$resp['status'];
+        return array(
+            'ok' => false,
+            'error' => $status > 0
+                ? 'Free translator (MyMemory) returned HTTP ' . $status . '.'
+                : ($resp['error'] !== '' ? $resp['error'] : 'Could not reach MyMemory.'),
+        );
+    }
+
+    $data = json_decode($resp['body'], true);
+    $translated = '';
+    if (is_array($data) && isset($data['responseData']['translatedText']) && is_string($data['responseData']['translatedText'])) {
+        $translated = decodeHtmlText($data['responseData']['translatedText']);
+    }
+    if ($translated === '' || stripos($translated, 'MYMEMORY WARNING') !== false) {
+        return array('ok' => false, 'error' => 'MyMemory could not translate this line right now.');
+    }
+
+    return array('ok' => true, 'translation' => $translated);
+}
+
+function translateSingleLineFree($text, $sourceLang = 'fr', $targetLang = 'en') {
+    $trimmed = trim((string)$text);
+    if ($trimmed === '') {
+        return array('ok' => true, 'translation' => '', 'provider' => 'none');
+    }
+
+    $mint = translateWithMinT($trimmed, 'text', $sourceLang, $targetLang);
+    if ($mint['ok']) {
+        return array(
+            'ok' => true,
+            'translation' => decodeHtmlText($mint['translation']),
+            'provider' => 'Wikimedia MinT',
+        );
+    }
+
+    $mm = translateLineWithMyMemory($trimmed, $sourceLang, $targetLang);
+    if ($mm['ok']) {
+        return array(
+            'ok' => true,
+            'translation' => $mm['translation'],
+            'provider' => 'MyMemory',
+        );
+    }
+
+    return array('ok' => false, 'error' => $mint['error']);
+}
+
+function extractMinTHtmlBatch($html, $expectedCount) {
+    $results = array_fill(0, $expectedCount, '');
+    $matched = array();
+
+    if (preg_match_all('/<p\b[^>]*\bid=["\']l(\d+)["\'][^>]*>([\s\S]*?)<\/p>/i', $html, $matches, PREG_SET_ORDER)) {
+        foreach ($matches as $m) {
+            $idx = (int)$m[1];
+            if ($idx >= 0 && $idx < $expectedCount) {
+                $results[$idx] = stripHtmlPlain($m[2]);
+                $matched[$idx] = true;
             }
         }
     }
 
-    sendJson($lastStatus === 429 ? 429 : 502, array('error' => $lastMsg));
+    if (count($matched) === $expectedCount) {
+        return $results;
+    }
+
+    if (preg_match_all('/<p\b[^>]*>([\s\S]*?)<\/p>/i', $html, $plainMatches)) {
+        if (count($plainMatches[1]) === $expectedCount) {
+            $out = array();
+            foreach ($plainMatches[1] as $inner) {
+                $out[] = stripHtmlPlain($inner);
+            }
+            return $out;
+        }
+    }
+
+    return null;
+}
+
+function translateLinesFree($lines) {
+    $count = count($lines);
+    if ($count === 0) {
+        return array('ok' => true, 'translations' => array(), 'summary' => '', 'provider' => 'Wikimedia MinT');
+    }
+
+    $batch = array();
+    $limit = min($count, 60);
+    for ($i = 0; $i < $limit; $i++) {
+        $batch[] = substrSafe(trim((string)$lines[$i]), MAX_LINE_LENGTH);
+    }
+
+    if (count($batch) === 1) {
+        if ($batch[0] === '') {
+            return array('ok' => true, 'translations' => array(''), 'summary' => '', 'provider' => 'none');
+        }
+        $single = translateSingleLineFree($batch[0]);
+        if (!$single['ok']) {
+            return $single;
+        }
+        return array(
+            'ok' => true,
+            'translations' => array($single['translation']),
+            'summary' => '',
+            'provider' => $single['provider'],
+        );
+    }
+
+    $translations = array_fill(0, count($batch), '');
+    $providersUsed = array();
+
+    for ($start = 0; $start < count($batch); $start += TRANSLATE_CHUNK_SIZE) {
+        $slice = array_slice($batch, $start, TRANSLATE_CHUNK_SIZE);
+        $nonEmptyIndices = array();
+        $htmlParts = array();
+
+        foreach ($slice as $localIdx => $line) {
+            if ($line !== '') {
+                $htmlParts[] = '<p id="l' . count($nonEmptyIndices) . '">' . escapeHtmlText($line) . '</p>';
+                $nonEmptyIndices[] = $localIdx;
+            }
+        }
+
+        if (count($nonEmptyIndices) === 0) {
+            continue;
+        }
+
+        $chunkOk = false;
+        $mint = translateWithMinT(implode('', $htmlParts), 'html', 'fr', 'en');
+        if ($mint['ok']) {
+            $extracted = extractMinTHtmlBatch($mint['translation'], count($nonEmptyIndices));
+            if ($extracted !== null) {
+                foreach ($nonEmptyIndices as $pos => $localIdx) {
+                    $translations[$start + $localIdx] = $extracted[$pos];
+                }
+                $providersUsed['Wikimedia MinT'] = true;
+                $chunkOk = true;
+            }
+        }
+
+        if (!$chunkOk) {
+            foreach ($nonEmptyIndices as $localIdx) {
+                $single = translateSingleLineFree($slice[$localIdx]);
+                if (!$single['ok']) {
+                    return $single;
+                }
+                $translations[$start + $localIdx] = $single['translation'];
+                $providersUsed[$single['provider']] = true;
+            }
+        }
+    }
+
+    return array(
+        'ok' => true,
+        'translations' => $translations,
+        'summary' => '',
+        'provider' => count($providersUsed) > 0 ? implode(', ', array_keys($providersUsed)) : 'Wikimedia MinT',
+    );
+}
+
+function fetchWiktionaryEntry($word) {
+    $url = WIKTIONARY_DEF_URL . rawurlencode($word);
+    $resp = httpRequest(
+        $url,
+        'GET',
+        array(
+            'Accept: application/json',
+            'User-Agent: ' . TRANSLATE_USER_AGENT,
+        ),
+        null,
+        10,
+        1048576,
+        true
+    );
+
+    if (!$resp['ok']) {
+        return null;
+    }
+
+    $data = json_decode($resp['body'], true);
+    if (!is_array($data) || !isset($data['fr']) || !is_array($data['fr']) || count($data['fr']) === 0) {
+        return null;
+    }
+
+    $first = $data['fr'][0];
+    $partOfSpeech = (isset($first['partOfSpeech']) && is_string($first['partOfSpeech']) && trim($first['partOfSpeech']) !== '')
+        ? trim($first['partOfSpeech'])
+        : 'Word';
+    $defs = (isset($first['definitions']) && is_array($first['definitions'])) ? $first['definitions'] : array();
+    if (count($defs) === 0) {
+        return null;
+    }
+
+    $cleanDefs = array();
+    $maxDefs = min(count($defs), 3);
+    for ($i = 0; $i < $maxDefs; $i++) {
+        if (isset($defs[$i]['definition']) && is_string($defs[$i]['definition'])) {
+            $cleaned = stripHtmlPlain($defs[$i]['definition']);
+            if ($cleaned !== '') {
+                $cleanDefs[] = $cleaned;
+            }
+        }
+    }
+    if (count($cleanDefs) === 0) {
+        return null;
+    }
+
+    $exampleSentence = '';
+    foreach ($defs as $d) {
+        if (isset($d['parsedExamples']) && is_array($d['parsedExamples']) && count($d['parsedExamples']) > 0) {
+            $ex = $d['parsedExamples'][0];
+            $exText = (isset($ex['example']) && is_string($ex['example'])) ? stripHtmlPlain($ex['example']) : '';
+            $exTrans = (isset($ex['translation']) && is_string($ex['translation'])) ? stripHtmlPlain($ex['translation']) : '';
+            if ($exText !== '') {
+                $exampleSentence = $exTrans !== '' ? ($exText . ' — ' . $exTrans) : $exText;
+                break;
+            }
+        }
+        if (isset($d['examples']) && is_array($d['examples']) && count($d['examples']) > 0 && is_string($d['examples'][0])) {
+            $exampleSentence = stripHtmlPlain($d['examples'][0]);
+            break;
+        }
+    }
+
+    return array(
+        'partOfSpeech' => $partOfSpeech,
+        'definition' => implode('; ', $cleanDefs),
+        'exampleSentence' => $exampleSentence,
+    );
+}
+
+function fetchFrenchWiktionaryIpa($word) {
+    $params = array(
+        'action' => 'query',
+        'prop' => 'revisions',
+        'rvprop' => 'content',
+        'rvslots' => 'main',
+        'format' => 'json',
+        'titles' => $word,
+    );
+    $url = FR_WIKTIONARY_API_URL . '?' . http_build_query($params);
+
+    $resp = httpRequest(
+        $url,
+        'GET',
+        array(
+            'Accept: application/json',
+            'User-Agent: ' . TRANSLATE_USER_AGENT,
+        ),
+        null,
+        8,
+        1048576,
+        true
+    );
+
+    if (!$resp['ok']) {
+        return '';
+    }
+
+    $data = json_decode($resp['body'], true);
+    if (!is_array($data) || !isset($data['query']['pages']) || !is_array($data['query']['pages'])) {
+        return '';
+    }
+    $firstPage = reset($data['query']['pages']);
+    if (!is_array($firstPage) || !isset($firstPage['revisions'][0]['slots']['main']['*'])) {
+        return '';
+    }
+    $wikitext = (string)$firstPage['revisions'][0]['slots']['main']['*'];
+    if (preg_match('/\{\{pron\|([^|}]+)\|fr(?:[|}])/i', $wikitext, $m)) {
+        $ipa = trim($m[1]);
+        if ($ipa !== '') {
+            return '/' . $ipa . '/';
+        }
+    }
+    return '';
+}
+
+function buildQuizFromSubtitles($subtitles) {
+    $unique = array();
+    foreach ($subtitles as $s) {
+        if (!is_array($s)) {
+            continue;
+        }
+        $fr = isset($s['french']) && is_string($s['french']) ? trim($s['french']) : '';
+        $en = isset($s['english']) && is_string($s['english']) ? trim($s['english']) : '';
+        if (lengthSafe($fr) < 6 || lengthSafe($en) < 3) {
+            continue;
+        }
+        $key = lowerSafe($en);
+        if (!isset($unique[$key])) {
+            $unique[$key] = array('french' => $fr, 'english' => $en);
+        }
+    }
+
+    $pool = array_values($unique);
+    $poolCount = count($pool);
+    if ($poolCount < 4) {
+        return array();
+    }
+
+    $qCount = min(3, $poolCount);
+    $step = max(1, (int)floor($poolCount / $qCount));
+    $questions = array();
+
+    for ($i = 0; $i < $qCount; $i++) {
+        $targetIdx = ($i * $step) % $poolCount;
+        $target = $pool[$targetIdx];
+        $distractors = array();
+        $seenLower = array(lowerSafe($target['english']) => true);
+
+        for ($offset = 1; $offset < $poolCount && count($distractors) < 3; $offset++) {
+            $candidate = $pool[($targetIdx + $offset) % $poolCount]['english'];
+            $candLower = lowerSafe($candidate);
+            if (!isset($seenLower[$candLower])) {
+                $distractors[] = $candidate;
+                $seenLower[$candLower] = true;
+            }
+        }
+
+        $options = array_merge(array($target['english']), $distractors);
+        $optCount = count($options);
+        $shift = ($targetIdx + $i) % $optCount;
+        $rotated = array_merge(array_slice($options, $shift), array_slice($options, 0, $shift));
+        $correctIdx = array_search($target['english'], $rotated, true);
+
+        $questions[] = array(
+            'id' => $i + 1,
+            'question' => 'Que signifie « ' . $target['french'] . ' » ?',
+            'options' => $rotated,
+            'correctAnswerIndex' => $correctIdx !== false ? $correctIdx : 0,
+            'explanation' => '« ' . $target['french'] . ' » translates to "' . $target['english'] . '".',
+        );
+    }
+
+    return $questions;
 }
 
 // ---------- Dispatch Routes ----------
@@ -1121,7 +1429,7 @@ if ($method === 'POST' && $route === '/videos/timedtext-url') {
     sendJson(200, array('raw' => $resp['body']));
 }
 
-// POST /api/ai/translate
+// POST /api/ai/translate (free public translation: Wikimedia MinT primary, MyMemory fallback)
 if ($method === 'POST' && $route === '/ai/translate') {
     $body = readJsonBody();
     $lines = isset($body['lines']) ? $body['lines'] : null;
@@ -1129,118 +1437,96 @@ if ($method === 'POST' && $route === '/ai/translate') {
         sendJson(400, array('error' => 'Expected a non-empty array of subtitle lines.'));
     }
 
-    $batch = array();
-    $limit = min(count($lines), 60);
-    for ($i = 0; $i < $limit; $i++) {
-        $batch[] = trim((string)$lines[$i]);
+    $result = translateLinesFree($lines);
+    if (!$result['ok']) {
+        sendJson(502, array('error' => $result['error']));
     }
 
-    $prompt = "Translate each French subtitle line below into concise, natural English.\n"
-        . "Preserve the exact order and count (" . count($batch) . " lines). Also write a 1-2 sentence English summary of what the video covers.\n"
-        . "Return JSON with:\n"
-        . "- translations: array of exactly " . count($batch) . " English strings\n"
-        . "- summary: short English summary";
-
-    $result = callGeminiJson(
-        array(
-            array('text' => $prompt),
-            array('text' => json_encode($batch, JSON_UNESCAPED_UNICODE)),
-        ),
-        array(
-            'type' => 'OBJECT',
-            'properties' => array(
-                'translations' => array(
-                    'type' => 'ARRAY',
-                    'items' => array('type' => 'STRING'),
-                ),
-                'summary' => array('type' => 'STRING'),
-            ),
-            'required' => array('translations', 'summary'),
-        )
-    );
-
     sendJson(200, array(
-        'translations' => isset($result['translations']) && is_array($result['translations']) ? $result['translations'] : array(),
-        'summary' => isset($result['summary']) && is_string($result['summary']) ? $result['summary'] : '',
+        'translations' => $result['translations'],
+        'summary' => '',
+        'provider' => $result['provider'],
     ));
 }
 
-// POST /api/ai/word-lookup
+// POST /api/ai/word-lookup (Wiktionary free dictionary + French Wiktionary IPA + translation fallback)
 if ($method === 'POST' && $route === '/ai/word-lookup') {
     $body = readJsonBody();
-    $word = isset($body['word']) && is_string($body['word']) ? trim($body['word']) : '';
-    $contextSentence = isset($body['contextSentence']) && is_string($body['contextSentence']) ? trim($body['contextSentence']) : '';
+    $word = isset($body['word']) && is_string($body['word']) ? substrSafe(trim($body['word']), 80) : '';
+    $contextSentence = isset($body['contextSentence']) && is_string($body['contextSentence'])
+        ? substrSafe(trim($body['contextSentence']), MAX_LINE_LENGTH)
+        : '';
     if ($word === '') {
         sendJson(400, array('error' => 'A French word is required.'));
     }
 
-    $prompt = "Provide a concise linguistic breakdown for the French word \"{$word}\" in the context of the sentence: \"{$contextSentence}\".\n"
-        . "Return a JSON object containing:\n"
-        . "- word: string\n"
-        . "- lemma: base dictionary form (infinitive / masculine singular)\n"
-        . "- ipa: phonetic pronunciation in IPA\n"
-        . "- partOfSpeech: noun, verb, adjective, adverb, etc.\n"
-        . "- definition: clear English definition\n"
-        . "- exampleSentence: example sentence in French with English translation\n"
-        . "- nuance: explanation of idiomatic or contextual usage in this sentence";
+    $normalized = preg_replace('/^[^\p{L}\p{N}\'-]+|[^\p{L}\p{N}\'-]+$/u', '', $word);
+    if (!is_string($normalized) || $normalized === '') {
+        $normalized = $word;
+    }
+    $lower = lowerSafe($normalized);
 
-    $result = callGeminiJson(
-        array(array('text' => $prompt)),
-        array(
-            'type' => 'OBJECT',
-            'properties' => array(
-                'word' => array('type' => 'STRING'),
-                'lemma' => array('type' => 'STRING'),
-                'ipa' => array('type' => 'STRING'),
-                'partOfSpeech' => array('type' => 'STRING'),
-                'definition' => array('type' => 'STRING'),
-                'exampleSentence' => array('type' => 'STRING'),
-                'nuance' => array('type' => 'STRING'),
-            ),
-        )
-    );
-
-    sendJson(200, $result);
-}
-
-// POST /api/ai/quiz
-if ($method === 'POST' && $route === '/ai/quiz') {
-    $body = readJsonBody();
-    $videoTitle = isset($body['videoTitle']) && is_string($body['videoTitle']) ? trim($body['videoTitle']) : '';
-    $summary = isset($body['summary']) && is_string($body['summary']) ? trim($body['summary']) : '';
-    if ($videoTitle === '') {
-        sendJson(400, array('error' => 'Video title is required.'));
+    $entry = fetchWiktionaryEntry($normalized);
+    $lookupTerm = $normalized;
+    if ($entry === null && $lower !== $normalized) {
+        $entry = fetchWiktionaryEntry($lower);
+        $lookupTerm = $lower;
     }
 
-    $prompt = "Create a 3-question French listening comprehension quiz based on the video titled \"{$videoTitle}\" with context: \"{$summary}\".\n"
-        . "Return a JSON array of 3 questions. Each question must have:\n"
-        . "- id: number\n"
-        . "- question: question in French\n"
-        . "- options: array of 4 possible answers in French\n"
-        . "- correctAnswerIndex: number (0 to 3)\n"
-        . "- explanation: English explanation of the correct answer";
+    $ipa = fetchFrenchWiktionaryIpa($lookupTerm);
 
-    $result = callGeminiJson(
-        array(array('text' => $prompt)),
-        array(
-            'type' => 'ARRAY',
-            'items' => array(
-                'type' => 'OBJECT',
-                'properties' => array(
-                    'id' => array('type' => 'INTEGER'),
-                    'question' => array('type' => 'STRING'),
-                    'options' => array(
-                        'type' => 'ARRAY',
-                        'items' => array('type' => 'STRING'),
-                    ),
-                    'correctAnswerIndex' => array('type' => 'INTEGER'),
-                    'explanation' => array('type' => 'STRING'),
-                ),
-            ),
-        )
-    );
+    if ($entry !== null) {
+        $exampleSentence = $entry['exampleSentence'];
+        if ($exampleSentence === '' && $contextSentence !== '') {
+            $ctxTrans = translateSingleLineFree($contextSentence);
+            $exampleSentence = ($ctxTrans['ok'] && $ctxTrans['translation'] !== '')
+                ? ($contextSentence . ' — ' . $ctxTrans['translation'])
+                : $contextSentence;
+        }
+        sendJson(200, array(
+            'word' => $normalized,
+            'lemma' => $lower,
+            'ipa' => $ipa,
+            'partOfSpeech' => $entry['partOfSpeech'],
+            'definition' => $entry['definition'],
+            'exampleSentence' => $exampleSentence,
+            'nuance' => 'Source: Wiktionary (free dictionary).',
+        ));
+    }
 
-    sendJson(200, $result);
+    $wordTrans = translateSingleLineFree($normalized);
+    if (!$wordTrans['ok']) {
+        sendJson(502, array('error' => $wordTrans['error']));
+    }
+
+    $exampleSentence = '';
+    if ($contextSentence !== '') {
+        $ctxTrans = translateSingleLineFree($contextSentence);
+        $exampleSentence = ($ctxTrans['ok'] && $ctxTrans['translation'] !== '')
+            ? ($contextSentence . ' — ' . $ctxTrans['translation'])
+            : $contextSentence;
+    }
+
+    sendJson(200, array(
+        'word' => $normalized,
+        'lemma' => $lower,
+        'ipa' => $ipa,
+        'partOfSpeech' => 'Term',
+        'definition' => $wordTrans['translation'] !== '' ? $wordTrans['translation'] : $normalized,
+        'exampleSentence' => $exampleSentence,
+        'nuance' => 'Translated via ' . $wordTrans['provider'] . ' (no exact Wiktionary entry found for this form).',
+    ));
+}
+
+// POST /api/ai/quiz (built directly from translated subtitle lines)
+if ($method === 'POST' && $route === '/ai/quiz') {
+    $body = readJsonBody();
+    $rawSubtitles = (isset($body['subtitles']) && is_array($body['subtitles'])) ? $body['subtitles'] : array();
+    $quiz = buildQuizFromSubtitles(array_slice($rawSubtitles, 0, 500));
+    if (count($quiz) === 0) {
+        sendJson(400, array('error' => 'Translate at least 4 subtitle lines first to build a comprehension quiz.'));
+    }
+    sendJson(200, $quiz);
 }
 
 sendJson(404, array('error' => 'API route not found.'));

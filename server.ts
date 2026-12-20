@@ -4,7 +4,6 @@ import path from 'path';
 import fs from 'fs/promises';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import { GoogleGenAI } from '@google/genai';
 import {
   YoutubeTranscript,
   YoutubeTranscriptDisabledError,
@@ -35,14 +34,13 @@ app.use(express.json({ limit: '5mb' }));
 
 const apiRouter = express.Router();
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+const TRANSLATE_USER_AGENT = 'CineFrancais/1.0 (https://www.artificialfiretiger.com/lingo/)';
+const MINT_TRANSLATE_URL = 'https://translate.wmcloud.org/api/translate';
+const MYMEMORY_TRANSLATE_URL = 'https://api.mymemory.translated.net/get';
+const WIKTIONARY_DEF_URL = 'https://en.wiktionary.org/api/rest_v1/page/definition/';
+const FR_WIKTIONARY_API_URL = 'https://fr.wiktionary.org/w/api.php';
+const TRANSLATE_CHUNK_SIZE = 12;
+const TRANSLATE_EMAIL = (process.env.TRANSLATE_EMAIL || '').trim();
 
 interface SubtitleItem {
   id: number;
@@ -294,103 +292,386 @@ function normalizeTranscriptToSeconds(
     .filter((item) => item.french.length > 0);
 }
 
-function extractReadableAiError(err: any): string {
-  const raw = typeof err?.message === 'string' ? err.message : '';
-  if (!raw) return 'Translation service is temporarily unavailable. Please try again.';
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function stripHtmlToPlainText(html: string): string {
+  const withoutBlocks = html
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ');
+  const withoutTags = withoutBlocks.replace(/<[^>]*>/g, ' ');
+  return decodeHtmlEntities(withoutTags).replace(/\s+([,.;:!?])/g, '$1');
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 15000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const parsed = JSON.parse(raw);
-    if (typeof parsed?.error?.message === 'string' && parsed.error.message.trim()) {
-      return parsed.error.message.trim();
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function translateWithMinT(
+  content: string,
+  format: 'text' | 'html',
+  sourceLang = 'fr',
+  targetLang = 'en'
+): Promise<string> {
+  const res = await fetchWithTimeout(
+    MINT_TRANSLATE_URL,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': TRANSLATE_USER_AGENT,
+      },
+      body: JSON.stringify({
+        source_language: sourceLang,
+        target_language: targetLang,
+        content,
+        format,
+      }),
+    },
+    18000
+  );
+
+  if (!res.ok) {
+    throw new Error(`Free translator (Wikimedia MinT) returned HTTP ${res.status}.`);
+  }
+  const data = (await res.json().catch(() => null)) as { translation?: unknown } | null;
+  if (!data || typeof data.translation !== 'string') {
+    throw new Error('Unexpected response from free translator (Wikimedia MinT).');
+  }
+  return data.translation;
+}
+
+async function translateLineWithMyMemory(
+  text: string,
+  sourceLang = 'fr',
+  targetLang = 'en'
+): Promise<string> {
+  const params = new URLSearchParams({
+    q: text,
+    langpair: `${sourceLang}|${targetLang}`,
+  });
+  if (TRANSLATE_EMAIL) {
+    params.set('de', TRANSLATE_EMAIL);
+  }
+
+  const res = await fetchWithTimeout(
+    `${MYMEMORY_TRANSLATE_URL}?${params.toString()}`,
+    {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': TRANSLATE_USER_AGENT,
+      },
+    },
+    12000
+  );
+
+  if (!res.ok) {
+    throw new Error(`Free translator (MyMemory) returned HTTP ${res.status}.`);
+  }
+  const data = (await res.json().catch(() => null)) as {
+    responseStatus?: number | string;
+    responseData?: { translatedText?: unknown };
+  } | null;
+  const translated =
+    typeof data?.responseData?.translatedText === 'string'
+      ? decodeHtmlEntities(data.responseData.translatedText)
+      : '';
+  if (!translated || /MYMEMORY WARNING/i.test(translated)) {
+    throw new Error('MyMemory could not translate this line right now.');
+  }
+  return translated;
+}
+
+async function translateSingleLineFree(
+  text: string,
+  sourceLang = 'fr',
+  targetLang = 'en'
+): Promise<{ translation: string; provider: string }> {
+  const trimmed = text.trim();
+  if (!trimmed) return { translation: '', provider: 'none' };
+
+  try {
+    const out = await translateWithMinT(trimmed, 'text', sourceLang, targetLang);
+    return { translation: decodeHtmlEntities(out), provider: 'Wikimedia MinT' };
+  } catch (mintErr) {
+    try {
+      const out = await translateLineWithMyMemory(trimmed, sourceLang, targetLang);
+      return { translation: out, provider: 'MyMemory' };
+    } catch {
+      throw mintErr;
     }
-  } catch {
-    // not a JSON-wrapped error message
   }
-  return raw;
 }
 
-function isTransientAiError(err: any): boolean {
-  const status = Number(err?.status ?? err?.code ?? 0);
-  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
-    return true;
+function extractMinTHtmlBatch(html: string, expectedCount: number): string[] | null {
+  const results = new Array<string>(expectedCount).fill('');
+  const matched = new Set<number>();
+  const regex = /<p\b[^>]*\bid=["']l(\d+)["'][^>]*>([\s\S]*?)<\/p>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(html)) !== null) {
+    const idx = Number(match[1]);
+    if (Number.isInteger(idx) && idx >= 0 && idx < expectedCount) {
+      results[idx] = stripHtmlToPlainText(match[2]);
+      matched.add(idx);
+    }
   }
-  const msg = String(err?.message || '');
-  return /\b(429|500|502|503|504|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|try again)\b/i.test(msg);
+  if (matched.size === expectedCount) {
+    return results;
+  }
+
+  // Fallback: match plain <p>...</p> tags in order if ids were stripped
+  const plainMatches = Array.from(html.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi));
+  if (plainMatches.length === expectedCount) {
+    return plainMatches.map((m) => stripHtmlToPlainText(m[1]));
+  }
+  return null;
 }
 
-async function callGeminiJson<T>(
-  input: string,
-  schema: Record<string, unknown>
-): Promise<T> {
-  const models = ['gemini-3.5-flash-lite', 'gemini-helium'];
-  let lastError: any = null;
+async function translateLinesFree(
+  frenchLines: string[]
+): Promise<{ translations: string[]; summary: string; provider: string }> {
+  if (frenchLines.length === 0) {
+    return { translations: [], summary: '', provider: 'Wikimedia MinT' };
+  }
 
-  for (const model of models) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const interaction = await ai.interactions.create({
-          model,
-          input,
-          store: false,
-          generation_config: { thinking_level: 'minimal' },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema,
-          },
+  const batchLines = frenchLines.slice(0, 60).map((l) => l.slice(0, MAX_LINE_LENGTH).trim());
+  const translations = new Array<string>(batchLines.length).fill('');
+  const providersUsed = new Set<string>();
+
+  if (batchLines.length === 1) {
+    if (!batchLines[0]) {
+      return { translations: [''], summary: '', provider: 'none' };
+    }
+    const single = await translateSingleLineFree(batchLines[0]);
+    return {
+      translations: [single.translation],
+      summary: '',
+      provider: single.provider,
+    };
+  }
+
+  for (let start = 0; start < batchLines.length; start += TRANSLATE_CHUNK_SIZE) {
+    const slice = batchLines.slice(start, start + TRANSLATE_CHUNK_SIZE);
+    const nonEmptyIndices: number[] = [];
+    const htmlParts: string[] = [];
+    slice.forEach((line, localIdx) => {
+      if (line) {
+        htmlParts.push(`<p id="l${nonEmptyIndices.length}">${escapeHtml(line)}</p>`);
+        nonEmptyIndices.push(localIdx);
+      }
+    });
+
+    if (nonEmptyIndices.length === 0) continue;
+
+    let chunkSucceeded = false;
+    try {
+      const translatedHtml = await translateWithMinT(htmlParts.join(''), 'html', 'fr', 'en');
+      const extracted = extractMinTHtmlBatch(translatedHtml, nonEmptyIndices.length);
+      if (extracted) {
+        nonEmptyIndices.forEach((localIdx, pos) => {
+          translations[start + localIdx] = extracted[pos];
         });
-        const text = interaction.output_text?.trim() || '';
-        if (!text) {
-          throw new Error('Empty response from translation service.');
-        }
-        return JSON.parse(text) as T;
-      } catch (err: any) {
-        lastError = err;
-        if (!isTransientAiError(err)) {
-          throw err;
-        }
-        if (attempt === 0) {
-          await new Promise((resolve) => setTimeout(resolve, 500));
-        }
+        providersUsed.add('Wikimedia MinT');
+        chunkSucceeded = true;
+      }
+    } catch {
+      // Fall back to line-by-line translation below
+    }
+
+    if (!chunkSucceeded) {
+      for (const localIdx of nonEmptyIndices) {
+        const single = await translateSingleLineFree(slice[localIdx]);
+        translations[start + localIdx] = single.translation;
+        providersUsed.add(single.provider);
       }
     }
   }
 
-  throw lastError || new Error('Translation service is temporarily busy. Please try again.');
+  return {
+    translations,
+    summary: '',
+    provider: Array.from(providersUsed).join(', ') || 'Wikimedia MinT',
+  };
 }
 
-async function translateLinesWithGemini(
-  frenchLines: string[]
-): Promise<{ translations: string[]; summary: string }> {
-  if (frenchLines.length === 0) {
-    return { translations: [], summary: '' };
+async function fetchWiktionaryEntry(word: string): Promise<{
+  partOfSpeech: string;
+  definition: string;
+  exampleSentence: string;
+} | null> {
+  const res = await fetchWithTimeout(
+    `${WIKTIONARY_DEF_URL}${encodeURIComponent(word)}`,
+    {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': TRANSLATE_USER_AGENT,
+      },
+    },
+    10000
+  );
+  if (!res.ok) return null;
+
+  const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  const frEntries = Array.isArray(data?.fr) ? (data!.fr as Array<Record<string, unknown>>) : [];
+  if (frEntries.length === 0) return null;
+
+  const firstEntry = frEntries[0];
+  const partOfSpeech =
+    typeof firstEntry?.partOfSpeech === 'string' && firstEntry.partOfSpeech.trim()
+      ? firstEntry.partOfSpeech.trim()
+      : 'Word';
+  const defs = Array.isArray(firstEntry?.definitions)
+    ? (firstEntry.definitions as Array<Record<string, unknown>>)
+    : [];
+  if (defs.length === 0) return null;
+
+  const cleanDefs = defs
+    .slice(0, 3)
+    .map((d) => (typeof d?.definition === 'string' ? stripHtmlToPlainText(d.definition) : ''))
+    .filter(Boolean);
+  if (cleanDefs.length === 0) return null;
+
+  let exampleSentence = '';
+  for (const d of defs) {
+    const parsedExamples = Array.isArray(d?.parsedExamples)
+      ? (d.parsedExamples as Array<Record<string, unknown>>)
+      : [];
+    if (parsedExamples.length > 0) {
+      const ex = parsedExamples[0];
+      const exText = typeof ex?.example === 'string' ? stripHtmlToPlainText(ex.example) : '';
+      const exTrans =
+        typeof ex?.translation === 'string' ? stripHtmlToPlainText(ex.translation) : '';
+      if (exText) {
+        exampleSentence = exTrans ? `${exText} — ${exTrans}` : exText;
+        break;
+      }
+    }
+    const rawExamples = Array.isArray(d?.examples) ? d.examples : [];
+    if (rawExamples.length > 0 && typeof rawExamples[0] === 'string') {
+      exampleSentence = stripHtmlToPlainText(rawExamples[0]);
+      break;
+    }
   }
 
-  const batchLines = frenchLines.slice(0, 60);
-  const prompt = `Translate each French subtitle line below into concise, natural English.
-Preserve the exact order and count (${batchLines.length} lines). Also write a 1-2 sentence English summary of what the video covers.
-Return JSON with:
-- translations: array of exactly ${batchLines.length} English strings
-- summary: short English summary
+  return {
+    partOfSpeech,
+    definition: cleanDefs.join('; '),
+    exampleSentence,
+  };
+}
 
-Lines:
-${JSON.stringify(batchLines)}`;
-
-  const parsed = await callGeminiJson<{ translations?: unknown; summary?: unknown }>(prompt, {
-    type: 'object',
-    properties: {
-      translations: {
-        type: 'array',
-        items: { type: 'string' },
-      },
-      summary: { type: 'string' },
-    },
-    required: ['translations', 'summary'],
+async function fetchFrenchWiktionaryIpa(word: string): Promise<string> {
+  const params = new URLSearchParams({
+    action: 'query',
+    prop: 'revisions',
+    rvprop: 'content',
+    rvslots: 'main',
+    format: 'json',
+    titles: word,
   });
 
-  return {
-    translations: Array.isArray(parsed.translations) ? parsed.translations.map(String) : [],
-    summary: typeof parsed.summary === 'string' ? parsed.summary : '',
-  };
+  try {
+    const res = await fetchWithTimeout(
+      `${FR_WIKTIONARY_API_URL}?${params.toString()}`,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': TRANSLATE_USER_AGENT,
+        },
+      },
+      8000
+    );
+    if (!res.ok) return '';
+    const data = (await res.json().catch(() => null)) as {
+      query?: { pages?: Record<string, { revisions?: Array<{ slots?: { main?: { '*'?: string } } }> }> };
+    } | null;
+    const pages = data?.query?.pages;
+    if (!pages) return '';
+    const firstPage = Object.values(pages)[0];
+    const wikitext = firstPage?.revisions?.[0]?.slots?.main?.['*'] || '';
+    const pronMatch = wikitext.match(/\{\{pron\|([^|}]+)\|fr(?:[|}])/i);
+    if (pronMatch && pronMatch[1].trim()) {
+      return `/${pronMatch[1].trim()}/`;
+    }
+  } catch {
+    // Optional IPA enrichment
+  }
+  return '';
+}
+
+function buildFallbackQuizFromSubtitles(
+  subtitles: Array<{ french: string; english: string }>
+): Array<{
+  id: number;
+  question: string;
+  options: string[];
+  correctAnswerIndex: number;
+  explanation: string;
+}> {
+  const usable = subtitles.filter(
+    (s) =>
+      typeof s?.french === 'string' &&
+      s.french.trim().length >= 6 &&
+      typeof s?.english === 'string' &&
+      s.english.trim().length >= 3
+  );
+  const uniqueByEnglish = new Map<string, { french: string; english: string }>();
+  for (const line of usable) {
+    const key = line.english.trim().toLowerCase();
+    if (!uniqueByEnglish.has(key)) {
+      uniqueByEnglish.set(key, { french: line.french.trim(), english: line.english.trim() });
+    }
+  }
+  const pool = Array.from(uniqueByEnglish.values());
+  if (pool.length < 4) return [];
+
+  const questionCount = Math.min(3, pool.length);
+  const step = Math.max(1, Math.floor(pool.length / questionCount));
+  const pickedIndices: number[] = [];
+  for (let i = 0; i < questionCount; i++) {
+    pickedIndices.push((i * step) % pool.length);
+  }
+
+  return pickedIndices.map((targetIdx, qIndex) => {
+    const target = pool[targetIdx];
+    const distractors: string[] = [];
+    for (let offset = 1; offset < pool.length && distractors.length < 3; offset++) {
+      const candidate = pool[(targetIdx + offset) % pool.length].english;
+      if (candidate.toLowerCase() !== target.english.toLowerCase() && !distractors.includes(candidate)) {
+        distractors.push(candidate);
+      }
+    }
+    const options = [target.english, ...distractors];
+    // Deterministic rotation so the correct answer isn't always first
+    const shift = (targetIdx + qIndex) % options.length;
+    const rotated = [...options.slice(shift), ...options.slice(0, shift)];
+    return {
+      id: qIndex + 1,
+      question: `Que signifie « ${target.french} » ?`,
+      options: rotated,
+      correctAnswerIndex: rotated.indexOf(target.english),
+      explanation: `« ${target.french} » translates to "${target.english}".`,
+    };
+  });
 }
 
 // ---------- Server-Side Library & Subtitles Persistence API ----------
@@ -879,7 +1160,7 @@ apiRouter.post('/videos/timedtext-url', async (req, res) => {
   }
 });
 
-// Translate a batch of real subtitle lines (on-demand snippet or batch translation)
+// Translate a batch of real subtitle lines via free public translation site (Wikimedia MinT / MyMemory)
 apiRouter.post('/ai/translate', async (req, res) => {
   const lines = req.body?.lines;
   if (!Array.isArray(lines) || lines.length === 0) {
@@ -888,91 +1169,112 @@ apiRouter.post('/ai/translate', async (req, res) => {
 
   const sanitized = lines.slice(0, 60).map((l) => String(l || '').trim());
   try {
-    const result = await translateLinesWithGemini(sanitized);
+    const result = await translateLinesFree(sanitized);
     return res.json(result);
   } catch (err: any) {
     return res.status(502).json({
-      error: extractReadableAiError(err),
+      error:
+        err?.message ||
+        'Free translation service is temporarily unavailable. Please try again.',
     });
   }
 });
 
-// Instant word lookup and grammar analysis
+// Word lookup via Wiktionary with free translation fallback
 apiRouter.post('/ai/word-lookup', async (req, res) => {
-  const word = typeof req.body?.word === 'string' ? req.body.word.trim() : '';
-  const contextSentence = typeof req.body?.contextSentence === 'string' ? req.body.contextSentence.trim() : '';
+  const word = typeof req.body?.word === 'string' ? req.body.word.trim().slice(0, 80) : '';
+  const contextSentence =
+    typeof req.body?.contextSentence === 'string'
+      ? req.body.contextSentence.trim().slice(0, MAX_LINE_LENGTH)
+      : '';
   if (!word) {
     return res.status(400).json({ error: 'A French word is required.' });
   }
 
-  try {
-    const prompt = `Provide a concise linguistic breakdown for the French word "${word}" in the context of the sentence: "${contextSentence}".
-Return a JSON object containing:
-- word: string
-- lemma: base dictionary form (infinitive / masculine singular)
-- ipa: phonetic pronunciation in IPA
-- partOfSpeech: noun, verb, adjective, adverb, etc.
-- definition: clear English definition
-- exampleSentence: example sentence in French with English translation
-- nuance: explanation of idiomatic or contextual usage in this sentence`;
+  const normalized = word.replace(/^[^\p{L}\p{N}'-]+|[^\p{L}\p{N}'-]+$/gu, '') || word;
+  const lower = normalized.toLowerCase();
 
-    const data = await callGeminiJson<Record<string, unknown>>(prompt, {
-      type: 'object',
-      properties: {
-        word: { type: 'string' },
-        lemma: { type: 'string' },
-        ipa: { type: 'string' },
-        partOfSpeech: { type: 'string' },
-        definition: { type: 'string' },
-        exampleSentence: { type: 'string' },
-        nuance: { type: 'string' },
-      },
-      required: ['word', 'lemma', 'definition'],
+  try {
+    let entry = await fetchWiktionaryEntry(normalized);
+    let lookupTerm = normalized;
+    if (!entry && lower !== normalized) {
+      entry = await fetchWiktionaryEntry(lower);
+      lookupTerm = lower;
+    }
+
+    const ipa = (await fetchFrenchWiktionaryIpa(lookupTerm)) || '';
+
+    if (entry) {
+      let exampleSentence = entry.exampleSentence;
+      if (!exampleSentence && contextSentence) {
+        try {
+          const ctxTrans = await translateSingleLineFree(contextSentence);
+          exampleSentence = ctxTrans.translation
+            ? `${contextSentence} — ${ctxTrans.translation}`
+            : contextSentence;
+        } catch {
+          exampleSentence = contextSentence;
+        }
+      }
+      return res.json({
+        word: normalized,
+        lemma: lower,
+        ipa,
+        partOfSpeech: entry.partOfSpeech,
+        definition: entry.definition,
+        exampleSentence,
+        nuance: 'Source: Wiktionary (free dictionary).',
+      });
+    }
+
+    // Fallback: free machine translation for inflected forms, slang, or phrases
+    const wordTrans = await translateSingleLineFree(normalized);
+    let exampleSentence = '';
+    if (contextSentence) {
+      try {
+        const ctxTrans = await translateSingleLineFree(contextSentence);
+        exampleSentence = ctxTrans.translation
+          ? `${contextSentence} — ${ctxTrans.translation}`
+          : contextSentence;
+      } catch {
+        exampleSentence = contextSentence;
+      }
+    }
+
+    return res.json({
+      word: normalized,
+      lemma: lower,
+      ipa,
+      partOfSpeech: 'Term',
+      definition: wordTrans.translation || normalized,
+      exampleSentence,
+      nuance: `Translated via ${wordTrans.provider} (no exact Wiktionary entry found for this form).`,
     });
-    return res.json(data);
   } catch (err: any) {
-    return res.status(502).json({ error: extractReadableAiError(err) });
+    return res.status(502).json({
+      error: err?.message || 'Could not look up this word right now. Please try again.',
+    });
   }
 });
 
-// Generate comprehension quiz based on video title/transcript summary
+// Build comprehension quiz directly from translated subtitle lines (no Gemini required)
 apiRouter.post('/ai/quiz', async (req, res) => {
-  const videoTitle = typeof req.body?.videoTitle === 'string' ? req.body.videoTitle.trim() : '';
-  const summary = typeof req.body?.summary === 'string' ? req.body.summary.trim() : '';
-  if (!videoTitle) {
-    return res.status(400).json({ error: 'Video title is required.' });
-  }
+  const rawSubtitles = Array.isArray(req.body?.subtitles) ? req.body.subtitles : [];
+  const sanitizedSubs: Array<{ french: string; english: string }> = rawSubtitles
+    .slice(0, 500)
+    .map((s: any) => ({
+      french: typeof s?.french === 'string' ? s.french.trim().slice(0, MAX_LINE_LENGTH) : '',
+      english: typeof s?.english === 'string' ? s.english.trim().slice(0, MAX_LINE_LENGTH) : '',
+    }))
+    .filter((s: { french: string; english: string }) => Boolean(s.french && s.english));
 
-  try {
-    const prompt = `Create a 3-question French listening comprehension quiz based on the video titled "${videoTitle}" with context: "${summary}".
-Return a JSON array of 3 questions. Each question must have:
-- id: number
-- question: question in French
-- options: array of 4 possible answers in French
-- correctAnswerIndex: number (0 to 3)
-- explanation: English explanation of the correct answer`;
-
-    const quiz = await callGeminiJson<unknown[]>(prompt, {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          id: { type: 'integer' },
-          question: { type: 'string' },
-          options: {
-            type: 'array',
-            items: { type: 'string' },
-          },
-          correctAnswerIndex: { type: 'integer' },
-          explanation: { type: 'string' },
-        },
-        required: ['id', 'question', 'options', 'correctAnswerIndex', 'explanation'],
-      },
+  const quiz = buildFallbackQuizFromSubtitles(sanitizedSubs);
+  if (quiz.length === 0) {
+    return res.status(400).json({
+      error: 'Translate at least 4 subtitle lines first to build a comprehension quiz.',
     });
-    return res.json(quiz);
-  } catch (err: any) {
-    return res.status(502).json({ error: extractReadableAiError(err) });
   }
+  return res.json(quiz);
 });
 
 apiRouter.use((_req, res) => {

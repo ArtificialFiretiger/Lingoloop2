@@ -78,7 +78,7 @@ export const WordLookupModal: React.FC<WordLookupModalProps> = ({
           <div className="flex flex-col items-center justify-center py-12">
             <Loader2 className="w-8 h-8 text-indigo-600 animate-spin mb-3" />
             <p className="text-sm font-medium text-slate-600 dark:text-slate-400">
-              Analyzing word "{word}" with Gemini AI...
+              Looking up "{word}" via Wiktionary...
             </p>
           </div>
         ) : result ? (

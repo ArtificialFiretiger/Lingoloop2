@@ -1,8 +1,8 @@
 <?php
-// Copy this file to config.php on your PHP host (never commit config.php)
-// to enable on-demand Gemini translation, word lookup, and quizzes.
+// Optional: copy this file to config.php on your PHP host (never commit config.php).
+// Translation now uses free public services (Wikimedia MinT + MyMemory + Wiktionary)
+// and works out of the box with no API key.
 return array(
-    'GEMINI_API_KEY' => '',
-    // Optional: override the Gemini model used by the REST API
-    'GEMINI_MODEL' => 'gemini-3.5-flash-lite',
+    // Optional email address sent only to MyMemory fallback to raise its free daily quota
+    'TRANSLATE_EMAIL' => '',
 );

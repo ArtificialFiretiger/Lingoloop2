@@ -7,9 +7,9 @@ Add French YouTube videos to your personal server-side library, attach subtitles
 - **Server-Side Curated Channels Library**: Every channel and YouTube video you add—along with any uploaded, fetched, or translated subtitles—is stored on the server in `data/library.json` via atomic file writes. Filter saved videos by channel and remove videos anytime. No YouTube search or hardcoded starter catalog.
 - **YouTube Subtitle Extraction (`youtube-transcript`)**: Extracts authentic video captions via `youtube-transcript` without any AI fallback for subtitles. Supports French (`fr`, `fr-*`) and falls back to the video's default track if a French track isn't listed. When captions are returned, they are automatically saved to the video in the server library.
 - **Transcript / JSON3 / SRT / VTT Importer**: Paste YouTube `json3` caption JSON, a `timedtext` URL from DevTools, copy-pasted YouTube *"Show transcript"* text, or upload `.json` / `.json3` / `.srt` / `.vtt` / `.txt` files directly. Loaded immediately with timestamps preserved and no upfront AI translation—translate individual snippets (or batches of up to 60 via **Translate All**) on demand later, with translations saved back to the server. Includes an in-app **How to add SRT / JSON3?** popup guide with DevTools steps and copyable `json3` / `.srt` examples.
-- **On-Demand Translation & Word Lookup**: Translates French caption lines to English on the server using Gemini (`@google/genai`), with click-to-lookup dictionary cards, IPA pronunciation, Web Speech audio, and a `localStorage`-persisted vocabulary flashcard deck.
+- **On-Demand Translation & Word Lookup**: Translates French caption lines to English using free public translation services (Wikimedia MinT primary, MyMemory fallback) with no API key required. Click any word for a Wiktionary dictionary lookup with French IPA pronunciation, Web Speech audio, and a `localStorage`-persisted vocabulary flashcard deck.
 - **Synced YouTube IFrame Player**: Uses the official YouTube IFrame Player API (`youtube-nocookie.com`) for real-time subtitle highlighting, click-to-seek, playback speed control (`0.75x`, `1x`, `1.25x`), segment looping, per-video subtitle timing sync (`-5s` / `-1s` / `-0.5s` / `+0.5s` / `+1s` / `+5s` saved in `localStorage`), and French CC defaults.
-- **Comprehension Quizzes**: Generates a 3-question French listening comprehension quiz from the active video context.
+- **Comprehension Quizzes**: Builds a 3-question French-to-English comprehension quiz directly from the active video's translated subtitle lines (no AI API key needed).
 
 ## Running Locally
 
@@ -17,9 +17,9 @@ Add French YouTube videos to your personal server-side library, attach subtitles
    ```bash
    npm install
    ```
-2. Configure environment variables in `.env` (see `.env.example`):
+2. Optional environment variables in `.env` (see `.env.example`) — no API key is required for translation:
    ```env
-   GEMINI_API_KEY="your_gemini_api_key"
+   TRANSLATE_EMAIL="optional_email_for_mymemory_fallback_quota"
    ```
 3. Start the dev server (runs Express + Vite on port `3000`):
    ```bash
@@ -42,7 +42,7 @@ User-added videos, channels, and saved subtitles persist in `data/library.json` 
 The built `dist/` folder includes a zero-dependency PHP API backend (copied from `public/`) so `.github/workflows/main.yml` works directly on PHP/Apache hosting at `https://www.artificialfiretiger.com/lingo/`:
 - `public/.htaccess` & `public/api/.htaccess` route `/lingo/api/*` to `api/index.php` and add SPA fallback to `index.html`.
 - `public/data/.htaccess` blocks direct web access to `data/library.json`. Saved videos and subtitles are created at runtime in `/public_html/lingo/data/library.json` (ensure `data/` is writable by PHP, and note that `library.json` is not committed so FTP deploys won't overwrite it).
-- **Optional Gemini AI on PHP**: copy `api/config.example.php` to `api/config.php` on the server (or set `GEMINI_API_KEY` in the environment) to enable on-demand translation, word lookup, and quizzes. `api/.htaccess` blocks direct HTTP access to `config.php` and `.env`.
+- **No API Key Needed on PHP**: translation, word lookup, and quizzes work out of the box using Wikimedia MinT, MyMemory (fallback), and Wiktionary. Optionally copy `api/config.example.php` to `api/config.php` to set `TRANSLATE_EMAIL` for a higher MyMemory daily fallback quota. `api/.htaccess` blocks direct HTTP access to `config.php` and `.env`.
 - `vite.config.ts` sets `base: '/lingo/'`, so built assets and API requests automatically target `/lingo/` and `/lingo/api/...`.
 - When running with Node.js locally or on a Node host, `server.ts` serves both `/lingo/api/*` and `/api/*` (override with `APP_BASE_PATH`).
 

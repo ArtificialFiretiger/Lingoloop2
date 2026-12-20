@@ -1,15 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { QuizQuestion } from '../types';
+import { QuizQuestion, SubtitleItem } from '../types';
 import { apiUrl } from '../utils/api';
 import { X, CheckCircle2, XCircle, Sparkles, Loader2, Award } from 'lucide-react';
 
 interface QuizModalProps {
   videoTitle: string;
   summary: string;
+  subtitles: SubtitleItem[];
   onClose: () => void;
 }
 
-export const QuizModal: React.FC<QuizModalProps> = ({ videoTitle, summary, onClose }) => {
+export const QuizModal: React.FC<QuizModalProps> = ({ videoTitle, summary, subtitles, onClose }) => {
   const [loading, setLoading] = useState(true);
   const [questions, setQuestions] = useState<QuizQuestion[]>([]);
   const [selectedAnswers, setSelectedAnswers] = useState<Record<number, number>>({});
@@ -26,7 +27,14 @@ export const QuizModal: React.FC<QuizModalProps> = ({ videoTitle, summary, onClo
         const res = await fetch(apiUrl('/api/ai/quiz'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ videoTitle, summary })
+          body: JSON.stringify({
+            videoTitle,
+            summary,
+            subtitles: subtitles
+              .filter((s) => s.french.trim() && s.english.trim())
+              .slice(0, 500)
+              .map((s) => ({ french: s.french, english: s.english })),
+          })
         });
         const data = await res.json();
         if (!res.ok) {
@@ -47,7 +55,7 @@ export const QuizModal: React.FC<QuizModalProps> = ({ videoTitle, summary, onClo
     return () => {
       isMounted = false;
     };
-  }, [videoTitle, summary]);
+  }, [videoTitle, summary, subtitles]);
 
   const handleSelect = (qId: number, optionIdx: number) => {
     if (submitted) return;
@@ -85,7 +93,7 @@ export const QuizModal: React.FC<QuizModalProps> = ({ videoTitle, summary, onClo
             <div className="flex flex-col items-center justify-center py-16">
               <Loader2 className="w-8 h-8 text-indigo-600 animate-spin mb-3" />
               <p className="text-sm font-medium text-slate-600 dark:text-slate-400">
-                Generating French comprehension quiz with Gemini AI...
+                Building French comprehension quiz from subtitles...
               </p>
             </div>
           ) : questions.length === 0 ? (

@@ -1086,6 +1086,7 @@ export default function App() {
         <QuizModal
           videoTitle={currentVideo.title}
           summary={summary}
+          subtitles={subtitles}
           onClose={() => setQuizModalOpen(false)}
         />
       )}
