@@ -95,7 +95,9 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [seekRequest, setSeekRequest] = useState<{ time: number; nonce: number } | null>(null);
   const [playbackRate, setPlaybackRate] = useState(1.0);
-  const [isLooping, setIsLooping] = useState(false);
+  const [loopIn, setLoopIn] = useState<number | null>(null);
+  const [loopOut, setLoopOut] = useState<number | null>(null);
+  const [isLoopEnabled, setIsLoopEnabled] = useState(false);
   const [showEnglish, setShowEnglish] = useState(true);
   const [subtitleDelays, setSubtitleDelays] = useState<Record<string, number>>(() => {
     try {
@@ -295,6 +297,9 @@ export default function App() {
       setSaveWarning(null);
       setTranslateError(null);
       setCurrentTime(0);
+      setLoopIn(null);
+      setLoopOut(null);
+      setIsLoopEnabled(false);
 
       if (!forceRefetch && Array.isArray(video.subtitles) && video.subtitles.length > 0) {
         setSubtitles(video.subtitles);
@@ -441,6 +446,9 @@ export default function App() {
           setSubtitleErrorCode(null);
           setSummary('');
           setCurrentTime(0);
+          setLoopIn(null);
+          setLoopOut(null);
+          setIsLoopEnabled(false);
         }
       }
     } catch (err: any) {
@@ -450,24 +458,77 @@ export default function App() {
     }
   };
 
+  const handleSetLoopIn = useCallback(
+    (rawTime: number) => {
+      const t = Math.max(0, Math.round(rawTime * 10) / 10);
+      setLoopIn(t);
+      if (loopOut !== null && t >= loopOut - 0.1) {
+        setLoopOut(null);
+        setIsLoopEnabled(false);
+      } else if (loopOut !== null) {
+        setIsLoopEnabled(true);
+      }
+    },
+    [loopOut]
+  );
+
+  const handleSetLoopOut = useCallback(
+    (rawTime: number) => {
+      const t = Math.max(0, Math.round(rawTime * 10) / 10);
+      if (loopIn !== null && Math.abs(t - loopIn) < 0.2) {
+        return;
+      }
+      if (loopIn !== null && t < loopIn) {
+        // Swap so [loopIn, loopOut] is always ordered
+        setLoopOut(loopIn);
+        setLoopIn(t);
+        setIsLoopEnabled(true);
+        return;
+      }
+      setLoopOut(t);
+      if (loopIn !== null) {
+        setIsLoopEnabled(true);
+      }
+    },
+    [loopIn]
+  );
+
+  const handleClearLoop = useCallback(() => {
+    setLoopIn(null);
+    setLoopOut(null);
+    setIsLoopEnabled(false);
+  }, []);
+
+  const handleToggleLoopEnabled = useCallback(() => {
+    if (loopIn === null || loopOut === null || loopOut <= loopIn) return;
+    setIsLoopEnabled((prev) => {
+      const next = !prev;
+      if (next && (currentTime >= loopOut || currentTime < loopIn)) {
+        setCurrentTime(loopIn);
+        setSeekRequest({ time: loopIn, nonce: Date.now() });
+      }
+      return next;
+    });
+  }, [loopIn, loopOut, currentTime]);
+
+  const handleJumpToLoopIn = useCallback(() => {
+    if (loopIn === null) return;
+    setCurrentTime(loopIn);
+    setSeekRequest({ time: loopIn, nonce: Date.now() });
+  }, [loopIn]);
+
   const handleTimeUpdate = useCallback(
     (time: number) => {
-      if (isLooping && subtitles.length > 0) {
-        const effectiveCurrent = currentTime - currentSubtitleDelay;
-        const effectiveNext = time - currentSubtitleDelay;
-        const activeSub = subtitles.find(
-          (s) => effectiveCurrent >= s.startTime && effectiveCurrent < s.endTime
-        );
-        if (activeSub && effectiveNext >= activeSub.endTime) {
-          const loopStart = Math.max(0, activeSub.startTime + currentSubtitleDelay);
-          setCurrentTime(loopStart);
-          setSeekRequest({ time: loopStart, nonce: Date.now() });
+      if (isLoopEnabled && loopIn !== null && loopOut !== null && loopOut > loopIn + 0.1) {
+        if (time >= loopOut) {
+          setCurrentTime(loopIn);
+          setSeekRequest({ time: loopIn, nonce: Date.now() });
           return;
         }
       }
       setCurrentTime(time);
     },
-    [isLooping, subtitles, currentTime, currentSubtitleDelay]
+    [isLoopEnabled, loopIn, loopOut]
   );
 
   const handleSeek = useCallback((time: number) => {
@@ -796,8 +857,14 @@ export default function App() {
                 onTimeUpdate={handleTimeUpdate}
                 playbackRate={playbackRate}
                 onSpeedChange={setPlaybackRate}
-                isLooping={isLooping}
-                onToggleLoop={() => setIsLooping(!isLooping)}
+                loopIn={loopIn}
+                loopOut={loopOut}
+                isLoopEnabled={isLoopEnabled}
+                onSetLoopIn={handleSetLoopIn}
+                onSetLoopOut={handleSetLoopOut}
+                onToggleLoopEnabled={handleToggleLoopEnabled}
+                onClearLoop={handleClearLoop}
+                onJumpToLoopIn={handleJumpToLoopIn}
               />
 
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-sm space-y-3">

@@ -759,6 +759,53 @@ function translateLinesFree($lines) {
     );
 }
 
+function extractFormOfTarget($rawHtml, $plainDef) {
+    if (preg_match('/class=["\'][^"\']*form-of-definition-link[^"\']*["\'][^>]*>[\s\S]*?<a\b[^>]*title=["\']([^"\'#]+)(?:#[^"\']*)?["\'][^>]*>/i', $rawHtml, $m)) {
+        $candidate = decodeHtmlText($m[1]);
+        $candidate = trim((string)preg_replace('/\s*\([^)]*\)\s*$/u', '', $candidate));
+        if ($candidate !== '' && stripos($candidate, 'Appendix:') !== 0) {
+            return $candidate;
+        }
+    }
+    if (preg_match('/\b(?:past participle|present participle|plural|feminine|masculine|inflection|singular|imperative|subjunctive|indicative|conditional|imperfect|future|participle|form|variant|alternative spelling|alternative form|short form|apocopic form|contraction)\s+of\s+([\p{L}\p{N}\'’-]+)/iu', $plainDef, $m)) {
+        return rtrim(trim($m[1]), ',.;:!?');
+    }
+    return null;
+}
+
+function isFormOfDefinition($rawHtml, $plainDef) {
+    if (stripos($rawHtml, 'form-of-definition') !== false) {
+        return true;
+    }
+    return (bool)preg_match('/\b(?:past participle|present participle|plural|feminine|masculine|inflection|singular|imperative|subjunctive|indicative|conditional|imperfect|future|participle|form|contraction)\s+of\s+/iu', $plainDef);
+}
+
+function extractShortFormNote($rawHtml, $fallbackPlain) {
+    $candidate = $fallbackPlain;
+    if (preg_match('/<span\b[^>]*class=["\'][^"\']*form-of-definition[^"\']*["\'][^>]*>([\s\S]*?)<\/span>/i', $rawHtml, $m)) {
+        $candidate = stripHtmlPlain($m[1]);
+    }
+    $candidate = trim((string)preg_replace('/:\s*$/u', '', $candidate));
+    return substrSafe($candidate, 140);
+}
+
+function extractExampleFromDefs($defs) {
+    foreach ($defs as $d) {
+        if (isset($d['parsedExamples']) && is_array($d['parsedExamples']) && count($d['parsedExamples']) > 0) {
+            $ex = $d['parsedExamples'][0];
+            $exText = (isset($ex['example']) && is_string($ex['example'])) ? stripHtmlPlain($ex['example']) : '';
+            $exTrans = (isset($ex['translation']) && is_string($ex['translation'])) ? stripHtmlPlain($ex['translation']) : '';
+            if ($exText !== '') {
+                return $exTrans !== '' ? ($exText . ' — ' . $exTrans) : $exText;
+            }
+        }
+        if (isset($d['examples']) && is_array($d['examples']) && count($d['examples']) > 0 && is_string($d['examples'][0])) {
+            return stripHtmlPlain($d['examples'][0]);
+        }
+    }
+    return '';
+}
+
 function fetchWiktionaryEntry($word) {
     $url = WIKTIONARY_DEF_URL . rawurlencode($word);
     $resp = httpRequest(
@@ -783,50 +830,160 @@ function fetchWiktionaryEntry($word) {
         return null;
     }
 
-    $first = $data['fr'][0];
-    $partOfSpeech = (isset($first['partOfSpeech']) && is_string($first['partOfSpeech']) && trim($first['partOfSpeech']) !== '')
-        ? trim($first['partOfSpeech'])
-        : 'Word';
-    $defs = (isset($first['definitions']) && is_array($first['definitions'])) ? $first['definitions'] : array();
-    if (count($defs) === 0) {
-        return null;
-    }
+    $firstFormOf = null;
+    $realPos = array();
+    $realDefs = array();
+    $realExample = '';
 
-    $cleanDefs = array();
-    $maxDefs = min(count($defs), 3);
-    for ($i = 0; $i < $maxDefs; $i++) {
-        if (isset($defs[$i]['definition']) && is_string($defs[$i]['definition'])) {
-            $cleaned = stripHtmlPlain($defs[$i]['definition']);
-            if ($cleaned !== '') {
-                $cleanDefs[] = $cleaned;
+    foreach ($data['fr'] as $entry) {
+        $pos = (isset($entry['partOfSpeech']) && is_string($entry['partOfSpeech']) && trim($entry['partOfSpeech']) !== '')
+            ? trim($entry['partOfSpeech'])
+            : 'Word';
+        $defs = (isset($entry['definitions']) && is_array($entry['definitions'])) ? $entry['definitions'] : array();
+        if (count($defs) === 0) {
+            continue;
+        }
+
+        $entryReal = array();
+        foreach ($defs as $d) {
+            $rawHtml = (isset($d['definition']) && is_string($d['definition'])) ? $d['definition'] : '';
+            if ($rawHtml === '') {
+                continue;
+            }
+            $plain = stripHtmlPlain($rawHtml);
+            if ($plain === '') {
+                continue;
+            }
+
+            if (isFormOfDefinition($rawHtml, $plain)) {
+                if ($firstFormOf === null) {
+                    $firstFormOf = array(
+                        'partOfSpeech' => $pos,
+                        'definition' => $plain,
+                        'exampleSentence' => extractExampleFromDefs($defs),
+                        'isFormOf' => true,
+                        'formNote' => extractShortFormNote($rawHtml, $plain),
+                        'lemmaTarget' => extractFormOfTarget($rawHtml, $plain),
+                    );
+                }
+            } elseif (count($entryReal) < 3) {
+                $entryReal[] = $plain;
+            }
+        }
+
+        if (count($entryReal) > 0 && count($realDefs) < 3) {
+            $realPos[] = $pos;
+            foreach ($entryReal as $r) {
+                if (count($realDefs) < 3 && !in_array($r, $realDefs, true)) {
+                    $realDefs[] = $r;
+                }
+            }
+            if ($realExample === '') {
+                $realExample = extractExampleFromDefs($defs);
             }
         }
     }
-    if (count($cleanDefs) === 0) {
-        return null;
+
+    if (count($realDefs) > 0) {
+        return array(
+            'partOfSpeech' => isset($realPos[0]) ? $realPos[0] : 'Word',
+            'definition' => implode('; ', $realDefs),
+            'exampleSentence' => $realExample,
+            'isFormOf' => false,
+            'formNote' => '',
+            'lemmaTarget' => null,
+        );
     }
 
-    $exampleSentence = '';
-    foreach ($defs as $d) {
-        if (isset($d['parsedExamples']) && is_array($d['parsedExamples']) && count($d['parsedExamples']) > 0) {
-            $ex = $d['parsedExamples'][0];
-            $exText = (isset($ex['example']) && is_string($ex['example'])) ? stripHtmlPlain($ex['example']) : '';
-            $exTrans = (isset($ex['translation']) && is_string($ex['translation'])) ? stripHtmlPlain($ex['translation']) : '';
-            if ($exText !== '') {
-                $exampleSentence = $exTrans !== '' ? ($exText . ' — ' . $exTrans) : $exText;
-                break;
+    return $firstFormOf;
+}
+
+function stripFrenchElision($word) {
+    if (preg_match('/^(?:jusqu|lorsqu|puisqu|qu|[ldjnmtsc])[\'’](.+)$/iu', $word, $m)) {
+        $rest = trim($m[1]);
+        if (lengthSafe($rest) >= 2) {
+            return $rest;
+        }
+    }
+    return null;
+}
+
+function resolveWiktionaryWithLemma($initialWord) {
+    $normalized = trim((string)$initialWord);
+    $lower = lowerSafe($normalized);
+
+    $startTerm = $normalized;
+    $entry = fetchWiktionaryEntry($normalized);
+    if ($entry === null && $lower !== $normalized) {
+        $entry = fetchWiktionaryEntry($lower);
+        $startTerm = $lower;
+    }
+    if ($entry === null) {
+        $stripped = stripFrenchElision($lower);
+        if ($stripped !== null) {
+            $entry = fetchWiktionaryEntry($stripped);
+            if ($entry !== null) {
+                $startTerm = $stripped;
             }
         }
-        if (isset($d['examples']) && is_array($d['examples']) && count($d['examples']) > 0 && is_string($d['examples'][0])) {
-            $exampleSentence = stripHtmlPlain($d['examples'][0]);
+    }
+
+    if ($entry === null) {
+        return array(
+            'entry' => null,
+            'resolvedTerm' => $lower,
+            'originalLookupTerm' => $startTerm,
+            'formNotes' => array(),
+        );
+    }
+
+    $visited = array(lowerSafe($startTerm) => true);
+    $formNotes = array();
+    $currentTerm = $startTerm;
+    $currentEntry = $entry;
+    $lastExample = $entry['exampleSentence'];
+
+    for ($hop = 0; $hop < 3; $hop++) {
+        if (!$currentEntry['isFormOf'] || $currentEntry['lemmaTarget'] === null || $currentEntry['lemmaTarget'] === '') {
             break;
         }
+        $nextLemma = trim((string)$currentEntry['lemmaTarget']);
+        $nextKey = lowerSafe($nextLemma);
+        if ($nextLemma === '' || isset($visited[$nextKey])) {
+            break;
+        }
+
+        if ($currentEntry['formNote'] !== '') {
+            $formNotes[] = $currentEntry['formNote'];
+        }
+        $visited[$nextKey] = true;
+
+        $nextEntry = fetchWiktionaryEntry($nextLemma);
+        if ($nextEntry === null) {
+            return array(
+                'entry' => $currentEntry,
+                'resolvedTerm' => $nextLemma,
+                'originalLookupTerm' => $startTerm,
+                'formNotes' => $formNotes,
+            );
+        }
+
+        $currentTerm = $nextLemma;
+        $currentEntry = $nextEntry;
+        if ($lastExample === '' && $nextEntry['exampleSentence'] !== '') {
+            $lastExample = $nextEntry['exampleSentence'];
+        }
+    }
+
+    if ($currentEntry['exampleSentence'] === '' && $lastExample !== '') {
+        $currentEntry['exampleSentence'] = $lastExample;
     }
 
     return array(
-        'partOfSpeech' => $partOfSpeech,
-        'definition' => implode('; ', $cleanDefs),
-        'exampleSentence' => $exampleSentence,
+        'entry' => $currentEntry,
+        'resolvedTerm' => $currentTerm,
+        'originalLookupTerm' => $startTerm,
+        'formNotes' => $formNotes,
     );
 }
 
@@ -1449,7 +1606,7 @@ if ($method === 'POST' && $route === '/ai/translate') {
     ));
 }
 
-// POST /api/ai/word-lookup (Wiktionary free dictionary + French Wiktionary IPA + translation fallback)
+// POST /api/ai/word-lookup (Wiktionary free dictionary following inflections to base lemma + translation fallback)
 if ($method === 'POST' && $route === '/ai/word-lookup') {
     $body = readJsonBody();
     $word = isset($body['word']) && is_string($body['word']) ? substrSafe(trim($body['word']), 80) : '';
@@ -1460,22 +1617,23 @@ if ($method === 'POST' && $route === '/ai/word-lookup') {
         sendJson(400, array('error' => 'A French word is required.'));
     }
 
-    $normalized = preg_replace('/^[^\p{L}\p{N}\'-]+|[^\p{L}\p{N}\'-]+$/u', '', $word);
+    $normalized = preg_replace('/^[^\p{L}\p{N}\'’-]+|[^\p{L}\p{N}\'’-]+$/u', '', $word);
     if (!is_string($normalized) || $normalized === '') {
         $normalized = $word;
     }
-    $lower = lowerSafe($normalized);
 
-    $entry = fetchWiktionaryEntry($normalized);
-    $lookupTerm = $normalized;
-    if ($entry === null && $lower !== $normalized) {
-        $entry = fetchWiktionaryEntry($lower);
-        $lookupTerm = $lower;
+    $resolved = resolveWiktionaryWithLemma($normalized);
+    $entry = $resolved['entry'];
+    $resolvedTerm = $resolved['resolvedTerm'];
+    $originalLookupTerm = $resolved['originalLookupTerm'];
+    $formNotes = $resolved['formNotes'];
+
+    $ipa = fetchFrenchWiktionaryIpa($originalLookupTerm);
+    if ($ipa === '' && lowerSafe($resolvedTerm) !== lowerSafe($originalLookupTerm)) {
+        $ipa = fetchFrenchWiktionaryIpa($resolvedTerm);
     }
 
-    $ipa = fetchFrenchWiktionaryIpa($lookupTerm);
-
-    if ($entry !== null) {
+    if ($entry !== null && !$entry['isFormOf']) {
         $exampleSentence = $entry['exampleSentence'];
         if ($exampleSentence === '' && $contextSentence !== '') {
             $ctxTrans = translateSingleLineFree($contextSentence);
@@ -1483,18 +1641,23 @@ if ($method === 'POST' && $route === '/ai/word-lookup') {
                 ? ($contextSentence . ' — ' . $ctxTrans['translation'])
                 : $contextSentence;
         }
+        $nuance = count($formNotes) > 0
+            ? (implode(' → ', $formNotes) . '. Source: Wiktionary.')
+            : 'Source: Wiktionary (free dictionary).';
+
         sendJson(200, array(
             'word' => $normalized,
-            'lemma' => $lower,
+            'lemma' => lowerSafe($resolvedTerm),
             'ipa' => $ipa,
             'partOfSpeech' => $entry['partOfSpeech'],
             'definition' => $entry['definition'],
             'exampleSentence' => $exampleSentence,
-            'nuance' => 'Source: Wiktionary (free dictionary).',
+            'nuance' => $nuance,
         ));
     }
 
-    $wordTrans = translateSingleLineFree($normalized);
+    $termToTranslate = $resolvedTerm !== '' ? $resolvedTerm : $normalized;
+    $wordTrans = translateSingleLineFree($termToTranslate);
     if (!$wordTrans['ok']) {
         sendJson(502, array('error' => $wordTrans['error']));
     }
@@ -1507,14 +1670,18 @@ if ($method === 'POST' && $route === '/ai/word-lookup') {
             : $contextSentence;
     }
 
+    $nuance = count($formNotes) > 0
+        ? (implode(' → ', $formNotes) . '. Definition translated via ' . $wordTrans['provider'] . '.')
+        : ('Translated via ' . $wordTrans['provider'] . ' (no exact Wiktionary entry found for this form).');
+
     sendJson(200, array(
         'word' => $normalized,
-        'lemma' => $lower,
+        'lemma' => lowerSafe($termToTranslate),
         'ipa' => $ipa,
-        'partOfSpeech' => 'Term',
-        'definition' => $wordTrans['translation'] !== '' ? $wordTrans['translation'] : $normalized,
+        'partOfSpeech' => ($entry !== null && isset($entry['partOfSpeech'])) ? $entry['partOfSpeech'] : 'Term',
+        'definition' => $wordTrans['translation'] !== '' ? $wordTrans['translation'] : $termToTranslate,
         'exampleSentence' => $exampleSentence,
-        'nuance' => 'Translated via ' . $wordTrans['provider'] . ' (no exact Wiktionary entry found for this form).',
+        'nuance' => $nuance,
     ));
 }
 

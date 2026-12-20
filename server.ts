@@ -511,11 +511,76 @@ async function translateLinesFree(
   };
 }
 
-async function fetchWiktionaryEntry(word: string): Promise<{
+interface WiktionaryParsedEntry {
   partOfSpeech: string;
   definition: string;
   exampleSentence: string;
-} | null> {
+  isFormOf: boolean;
+  formNote: string;
+  lemmaTarget: string | null;
+}
+
+function extractFormOfTarget(rawHtml: string, plainDef: string): string | null {
+  // Primary: Wiktionary wraps the target lemma inside <span class="form-of-definition-link">...<a title="LEMMA">
+  const linkSpanMatch = rawHtml.match(
+    /class=["'][^"']*form-of-definition-link[^"']*["'][^>]*>[\s\S]*?<a\b[^>]*title=["']([^"'#]+)(?:#[^"']*)?["'][^>]*>/i
+  );
+  if (linkSpanMatch && linkSpanMatch[1].trim()) {
+    const candidate = decodeHtmlEntities(linkSpanMatch[1]).replace(/\s*\([^)]*\)\s*$/, '').trim();
+    if (candidate && !/^Appendix:/i.test(candidate)) {
+      return candidate;
+    }
+  }
+
+  // Fallback: plain-text gloss pattern such as "past participle of évoquer"
+  const plainMatch = plainDef.match(
+    /\b(?:past participle|present participle|plural|feminine|masculine|inflection|singular|imperative|subjunctive|indicative|conditional|imperfect|future|participle|form|variant|alternative spelling|alternative form|short form|apocopic form|contraction)\s+of\s+([\p{L}\p{N}'’-]+)/iu
+  );
+  if (plainMatch && plainMatch[1].trim()) {
+    return plainMatch[1].trim().replace(/[,.;:!?]+$/, '');
+  }
+  return null;
+}
+
+function isFormOfDefinition(rawHtml: string, plainDef: string): boolean {
+  if (/form-of-definition/i.test(rawHtml)) return true;
+  return /\b(?:past participle|present participle|plural|feminine|masculine|inflection|singular|imperative|subjunctive|indicative|conditional|imperfect|future|participle|form|contraction)\s+of\s+/i.test(
+    plainDef
+  );
+}
+
+function extractShortFormNote(rawHtml: string, fallbackPlain: string): string {
+  // Extract just the first concise form-of span so long <ol> verb tables stay readable
+  const spanMatch = rawHtml.match(
+    /<span\b[^>]*class=["'][^"']*form-of-definition[^"']*["'][^>]*>([\s\S]*?)<\/span>/i
+  );
+  const candidate = spanMatch ? stripHtmlToPlainText(spanMatch[1]) : fallbackPlain;
+  return candidate.replace(/:\s*$/, '').slice(0, 140).trim();
+}
+
+function extractExampleFromDefs(defs: Array<Record<string, unknown>>): string {
+  for (const d of defs) {
+    const parsedExamples = Array.isArray(d?.parsedExamples)
+      ? (d.parsedExamples as Array<Record<string, unknown>>)
+      : [];
+    if (parsedExamples.length > 0) {
+      const ex = parsedExamples[0];
+      const exText = typeof ex?.example === 'string' ? stripHtmlToPlainText(ex.example) : '';
+      const exTrans =
+        typeof ex?.translation === 'string' ? stripHtmlToPlainText(ex.translation) : '';
+      if (exText) {
+        return exTrans ? `${exText} — ${exTrans}` : exText;
+      }
+    }
+    const rawExamples = Array.isArray(d?.examples) ? d.examples : [];
+    if (rawExamples.length > 0 && typeof rawExamples[0] === 'string') {
+      return stripHtmlToPlainText(rawExamples[0]);
+    }
+  }
+  return '';
+}
+
+async function fetchWiktionaryEntry(word: string): Promise<WiktionaryParsedEntry | null> {
   const res = await fetchWithTimeout(
     `${WIKTIONARY_DEF_URL}${encodeURIComponent(word)}`,
     {
@@ -533,48 +598,154 @@ async function fetchWiktionaryEntry(word: string): Promise<{
   const frEntries = Array.isArray(data?.fr) ? (data!.fr as Array<Record<string, unknown>>) : [];
   if (frEntries.length === 0) return null;
 
-  const firstEntry = frEntries[0];
-  const partOfSpeech =
-    typeof firstEntry?.partOfSpeech === 'string' && firstEntry.partOfSpeech.trim()
-      ? firstEntry.partOfSpeech.trim()
-      : 'Word';
-  const defs = Array.isArray(firstEntry?.definitions)
-    ? (firstEntry.definitions as Array<Record<string, unknown>>)
-    : [];
-  if (defs.length === 0) return null;
+  let firstFormOf: WiktionaryParsedEntry | null = null;
+  const realPosCandidates: string[] = [];
+  const realDefCandidates: string[] = [];
+  let realExample = '';
 
-  const cleanDefs = defs
-    .slice(0, 3)
-    .map((d) => (typeof d?.definition === 'string' ? stripHtmlToPlainText(d.definition) : ''))
-    .filter(Boolean);
-  if (cleanDefs.length === 0) return null;
-
-  let exampleSentence = '';
-  for (const d of defs) {
-    const parsedExamples = Array.isArray(d?.parsedExamples)
-      ? (d.parsedExamples as Array<Record<string, unknown>>)
+  for (const entry of frEntries) {
+    const pos =
+      typeof entry?.partOfSpeech === 'string' && entry.partOfSpeech.trim()
+        ? entry.partOfSpeech.trim()
+        : 'Word';
+    const defs = Array.isArray(entry?.definitions)
+      ? (entry.definitions as Array<Record<string, unknown>>)
       : [];
-    if (parsedExamples.length > 0) {
-      const ex = parsedExamples[0];
-      const exText = typeof ex?.example === 'string' ? stripHtmlToPlainText(ex.example) : '';
-      const exTrans =
-        typeof ex?.translation === 'string' ? stripHtmlToPlainText(ex.translation) : '';
-      if (exText) {
-        exampleSentence = exTrans ? `${exText} — ${exTrans}` : exText;
-        break;
+    if (defs.length === 0) continue;
+
+    const realDefsForEntry: string[] = [];
+    for (const d of defs) {
+      const rawHtml = typeof d?.definition === 'string' ? d.definition : '';
+      if (!rawHtml) continue;
+      const plain = stripHtmlToPlainText(rawHtml);
+      if (!plain) continue;
+
+      if (isFormOfDefinition(rawHtml, plain)) {
+        if (!firstFormOf) {
+          const target = extractFormOfTarget(rawHtml, plain);
+          firstFormOf = {
+            partOfSpeech: pos,
+            definition: plain,
+            exampleSentence: extractExampleFromDefs(defs),
+            isFormOf: true,
+            formNote: extractShortFormNote(rawHtml, plain),
+            lemmaTarget: target,
+          };
+        }
+      } else if (realDefsForEntry.length < 3) {
+        realDefsForEntry.push(plain);
       }
     }
-    const rawExamples = Array.isArray(d?.examples) ? d.examples : [];
-    if (rawExamples.length > 0 && typeof rawExamples[0] === 'string') {
-      exampleSentence = stripHtmlToPlainText(rawExamples[0]);
-      break;
+
+    if (realDefsForEntry.length > 0 && realDefCandidates.length < 3) {
+      realPosCandidates.push(pos);
+      for (const r of realDefsForEntry) {
+        if (realDefCandidates.length < 3 && !realDefCandidates.includes(r)) {
+          realDefCandidates.push(r);
+        }
+      }
+      if (!realExample) {
+        realExample = extractExampleFromDefs(defs);
+      }
     }
   }
 
+  if (realDefCandidates.length > 0) {
+    return {
+      partOfSpeech: realPosCandidates[0] || 'Word',
+      definition: realDefCandidates.join('; '),
+      exampleSentence: realExample,
+      isFormOf: false,
+      formNote: '',
+      lemmaTarget: null,
+    };
+  }
+
+  return firstFormOf;
+}
+
+function stripFrenchElision(word: string): string | null {
+  const match = word.match(/^(?:jusqu|lorsqu|puisqu|qu|[ldjnmtsc])['’](.+)$/i);
+  if (!match) return null;
+  const rest = match[1].trim();
+  return rest.length >= 2 ? rest : null;
+}
+
+async function resolveWiktionaryWithLemma(
+  initialWord: string
+): Promise<{
+  entry: WiktionaryParsedEntry | null;
+  resolvedTerm: string;
+  originalLookupTerm: string;
+  formNotes: string[];
+}> {
+  const normalized = initialWord.trim();
+  const lower = normalized.toLowerCase();
+
+  let startTerm = normalized;
+  let entry = await fetchWiktionaryEntry(normalized);
+  if (!entry && lower !== normalized) {
+    entry = await fetchWiktionaryEntry(lower);
+    startTerm = lower;
+  }
+  if (!entry) {
+    const stripped = stripFrenchElision(lower);
+    if (stripped) {
+      entry = await fetchWiktionaryEntry(stripped);
+      if (entry) {
+        startTerm = stripped;
+      }
+    }
+  }
+
+  if (!entry) {
+    return { entry: null, resolvedTerm: lower, originalLookupTerm: startTerm, formNotes: [] };
+  }
+
+  const visited = new Set<string>([startTerm.toLowerCase()]);
+  const formNotes: string[] = [];
+  let currentTerm = startTerm;
+  let currentEntry = entry;
+  let lastExample = entry.exampleSentence;
+
+  for (let hop = 0; hop < 3; hop++) {
+    if (!currentEntry.isFormOf || !currentEntry.lemmaTarget) break;
+    const nextLemma = currentEntry.lemmaTarget.trim();
+    const nextKey = nextLemma.toLowerCase();
+    if (!nextLemma || visited.has(nextKey)) break;
+
+    if (currentEntry.formNote) {
+      formNotes.push(currentEntry.formNote);
+    }
+    visited.add(nextKey);
+
+    const nextEntry = await fetchWiktionaryEntry(nextLemma);
+    if (!nextEntry) {
+      // Target lemma page missing; keep pointer so caller can translate the lemma itself
+      return {
+        entry: currentEntry,
+        resolvedTerm: nextLemma,
+        originalLookupTerm: startTerm,
+        formNotes,
+      };
+    }
+
+    currentTerm = nextLemma;
+    currentEntry = nextEntry;
+    if (!lastExample && nextEntry.exampleSentence) {
+      lastExample = nextEntry.exampleSentence;
+    }
+  }
+
+  if (!currentEntry.exampleSentence && lastExample) {
+    currentEntry = { ...currentEntry, exampleSentence: lastExample };
+  }
+
   return {
-    partOfSpeech,
-    definition: cleanDefs.join('; '),
-    exampleSentence,
+    entry: currentEntry,
+    resolvedTerm: currentTerm,
+    originalLookupTerm: startTerm,
+    formNotes,
   };
 }
 
@@ -1180,7 +1351,7 @@ apiRouter.post('/ai/translate', async (req, res) => {
   }
 });
 
-// Word lookup via Wiktionary with free translation fallback
+// Word lookup via Wiktionary (follows inflections to base lemma) with free translation fallback
 apiRouter.post('/ai/word-lookup', async (req, res) => {
   const word = typeof req.body?.word === 'string' ? req.body.word.trim().slice(0, 80) : '';
   const contextSentence =
@@ -1191,20 +1362,18 @@ apiRouter.post('/ai/word-lookup', async (req, res) => {
     return res.status(400).json({ error: 'A French word is required.' });
   }
 
-  const normalized = word.replace(/^[^\p{L}\p{N}'-]+|[^\p{L}\p{N}'-]+$/gu, '') || word;
-  const lower = normalized.toLowerCase();
+  const normalized = word.replace(/^[^\p{L}\p{N}'’-]+|[^\p{L}\p{N}'’-]+$/gu, '') || word;
 
   try {
-    let entry = await fetchWiktionaryEntry(normalized);
-    let lookupTerm = normalized;
-    if (!entry && lower !== normalized) {
-      entry = await fetchWiktionaryEntry(lower);
-      lookupTerm = lower;
+    const resolved = await resolveWiktionaryWithLemma(normalized);
+    const { entry, resolvedTerm, originalLookupTerm, formNotes } = resolved;
+
+    let ipa = (await fetchFrenchWiktionaryIpa(originalLookupTerm)) || '';
+    if (!ipa && resolvedTerm.toLowerCase() !== originalLookupTerm.toLowerCase()) {
+      ipa = (await fetchFrenchWiktionaryIpa(resolvedTerm)) || '';
     }
 
-    const ipa = (await fetchFrenchWiktionaryIpa(lookupTerm)) || '';
-
-    if (entry) {
+    if (entry && !entry.isFormOf) {
       let exampleSentence = entry.exampleSentence;
       if (!exampleSentence && contextSentence) {
         try {
@@ -1216,19 +1385,24 @@ apiRouter.post('/ai/word-lookup', async (req, res) => {
           exampleSentence = contextSentence;
         }
       }
+      const nuance =
+        formNotes.length > 0
+          ? `${formNotes.join(' → ')}. Source: Wiktionary.`
+          : 'Source: Wiktionary (free dictionary).';
       return res.json({
         word: normalized,
-        lemma: lower,
+        lemma: resolvedTerm.toLowerCase(),
         ipa,
         partOfSpeech: entry.partOfSpeech,
         definition: entry.definition,
         exampleSentence,
-        nuance: 'Source: Wiktionary (free dictionary).',
+        nuance,
       });
     }
 
-    // Fallback: free machine translation for inflected forms, slang, or phrases
-    const wordTrans = await translateSingleLineFree(normalized);
+    // Fallback: free machine translation (if Wiktionary had no entry or only an unresolved form-of)
+    const termToTranslate = resolvedTerm || normalized;
+    const wordTrans = await translateSingleLineFree(termToTranslate);
     let exampleSentence = '';
     if (contextSentence) {
       try {
@@ -1241,14 +1415,19 @@ apiRouter.post('/ai/word-lookup', async (req, res) => {
       }
     }
 
+    const nuance =
+      formNotes.length > 0
+        ? `${formNotes.join(' → ')}. Definition translated via ${wordTrans.provider}.`
+        : `Translated via ${wordTrans.provider} (no exact Wiktionary entry found for this form).`;
+
     return res.json({
       word: normalized,
-      lemma: lower,
+      lemma: termToTranslate.toLowerCase(),
       ipa,
-      partOfSpeech: 'Term',
-      definition: wordTrans.translation || normalized,
+      partOfSpeech: entry?.partOfSpeech || 'Term',
+      definition: wordTrans.translation || termToTranslate,
       exampleSentence,
-      nuance: `Translated via ${wordTrans.provider} (no exact Wiktionary entry found for this form).`,
+      nuance,
     });
   } catch (err: any) {
     return res.status(502).json({
